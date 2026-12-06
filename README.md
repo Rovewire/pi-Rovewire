@@ -62,7 +62,7 @@ repository in the Rovewire `dsh2pi` design workspace
 
 | Item | Version / note |
 | --- | --- |
-| Node.js | `>=22.14.0` (`package.json` engines). Verified locally on Node `24.17.0`; CI covers Node `22.14.0` and `24` on Linux. |
+| Node.js | `>=22.19.0` (`package.json` engines). Verified locally on Node `24.17.0`; CI covers Node `22.19.0` and `24` on Linux. |
 | npm | Any npm that supports lockfile v3; verified with npm `11.13.0`. |
 | Pi CLI | `1.8.0`, invoked as `pi --mode rpc`. Pass the JS bundle path (`dist/bundle/cli.js`), not the Windows `.cmd` shim. |
 | Pi package | `@earendil-works/pi-coding-agent@1.8.0` (optional peer). Needed for session discovery. Install it or point `piPackageEntry` at its `dist/index.js`. |
@@ -238,7 +238,7 @@ review.
 ## CI
 
 `.github/workflows/ci.yml` runs on pull requests and pushes to `main` for Node
-`22.14.0` and `24`: `npm ci`, `npm run typecheck`, `npm run build`, `npm test`.
+`22.19.0` and `24`: `npm ci`, `npm run typecheck`, `npm run build`, `npm test`.
 The opt-in real Pi test is not run in CI because it requires an installed Pi
 1.8.0 and is Windows-verified only.
 
