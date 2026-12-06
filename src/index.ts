@@ -1,0 +1,45 @@
+export { PiHostService } from './host.js';
+export type {
+  Binding,
+  CancelResult,
+  CreateRequest,
+  DetailResult,
+  OpenRequest,
+  OpenResult,
+  PiHostConfig,
+  ReadResult,
+  SubmitResult,
+  WorkspaceConfig
+} from './host.js';
+export { PiHostClient } from './client.js';
+export type { HostClientOptions } from './client.js';
+export { LocalHostServer } from './server.js';
+export type { ServerOptions } from './server.js';
+export { validateProfile } from './profile.js';
+export { projectSession, projectLive, terminalOutcome } from './projection.js';
+export { Outbox } from './outbox.js';
+export { RequestJournal } from './journal.js';
+export { SessionLease } from './lease.js';
+export { RpcPiRuntime } from './pi/runtime.js';
+export type { PiRuntime, RuntimeFactory, OpenRuntimeOptions } from './pi/runtime.js';
+export { PiRpcProcess, buildArgs } from './pi/rpc.js';
+export type {
+  Catalog as PiCatalog,
+  HostDetail,
+  LiveEvent,
+  PiAgentProfile,
+  PiSessionEntry,
+  PiSessionState,
+  PiSessionSummary,
+  ProjectedEvent,
+  RequestRecord,
+  RovewireEvent,
+  ThinkingLevel
+} from './types.js';
+export type {
+  HostSessionError,
+  HostSessionRequest,
+  HostSessionResponse,
+  HostSessionResponseMap,
+  LocalFrame
+} from './protocol.js';
