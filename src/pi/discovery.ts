@@ -190,7 +190,7 @@ export function toSummary(
 export function sanitizeTitle(value: string): string {
   const cleaned = value
     .replace(
-      /(?:[A-Za-z]:[\\/]|\\\\|\/(?:home|Users|root|etc|var|opt|usr|tmp|srv|mnt)\/|~\/)[^\s"'`]+/g,
+      /(?:(?<![A-Za-z0-9])[A-Za-z]:[\\/]|(?<![:/])\\\\[^\s\\/"'`]+[\\/]|(?<![:/])\/(?:home|Users|root|etc|var|opt|usr|tmp|srv|mnt|data|workspace)\b|(?<![:/])\/(?:[^\s\/"'`]+\/)+|(?<![:/])~\/)[^\s"'`]*/g,
       '<path>'
     )
     .replace(/[\u0000-\u001f\u007f]/g, ' ');
