@@ -72,6 +72,7 @@ export interface HostSessionResponseMap {
     latest_cursor: number;
     has_more: boolean;
     busy: boolean;
+    adaptation_complete: boolean;
     native_session_id: string;
     workspace_id: string;
   };

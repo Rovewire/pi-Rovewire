@@ -44,7 +44,7 @@ proposal; it does not implement the proposed wire capability.
    attestation, and acquires the lease.
 4. **read** re-reads the session file, projects all entries, filters entries
    after the requested native position, returns a bounded page, the live buffer,
-   gaps, and `has_more`.
+   gaps, `has_more`, and `adaptation_complete` (false after a fatal gap).
 5. **submit** checks request bounds, binding, workspace, profile, and an
    existing journal record before the lease. It then acquires the lease, writes
    the journal entry before calling Pi, single-flights runtime creation, rejects
@@ -162,8 +162,10 @@ directory. It does not write into Pi's global configuration.
   without stopping history.
 - Fatal adaptation gaps (unknown required entry type or unknown message role)
   stop projection and emit one durable `adaptation_gap` event at a stable
-  position. Lossy gaps (truncated text, oversized detail) keep the turn
-  publishable and do not change the attempt outcome.
+  position; `read` then reports `adaptation_complete: false` instead of
+  presenting the history as continuous. Lossy gaps (truncated text, oversized
+  detail) keep the turn publishable, leave `adaptation_complete` true, and do
+  not change the attempt outcome.
 
 ### Profile and model handling
 

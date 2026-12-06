@@ -102,6 +102,9 @@ export interface ReadResult {
   latest_cursor: number;
   has_more: boolean;
   busy: boolean;
+  // False when projection stopped at an unknown required native entry, so the
+  // durable fingerprint is never presented as a complete history.
+  adaptation_complete: boolean;
   native_session_id: string;
   workspace_id: string;
 }
@@ -455,6 +458,7 @@ export class PiHostService {
       latest_cursor: latest,
       has_more: page.length < remaining.length,
       busy,
+      adaptation_complete: !projected.fatal,
       native_session_id: binding.native_session_id,
       workspace_id: binding.workspace_id
     };

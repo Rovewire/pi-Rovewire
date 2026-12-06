@@ -200,6 +200,7 @@ test(
     assert.equal(read.latest_cursor, 90999);
     assert.equal(read.has_more, false);
     assert.equal(read.busy, false);
+    assert.equal(read.adaptation_complete, false);
     assert.deepEqual(read.live, []);
     assert.deepEqual(read.gaps, ['unknown required native entry type: mystery_required']);
 
@@ -321,6 +322,7 @@ test(
       assistantMessageEvent: { type: 'text_delta', delta: 'public live delta' }
     });
     const liveRead = await host.read('alice', sessionId, 0, 128);
+    assert.equal(liveRead.adaptation_complete, true);
     assert.ok(liveRead.live.some((event) => event.text === 'public live delta'));
     assert.equal(JSON.stringify(liveRead.live).includes(PRIVATE_MARKER), false);
     assert.equal(JSON.stringify(liveRead.events).includes(PRIVATE_MARKER), false);
@@ -668,6 +670,7 @@ test('unknown required native entries surface as adaptation gaps', { skip: needs
 
   const { sessionId } = await openSession(host, env);
   const read = await host.read('alice', sessionId, 0, 128);
+  assert.equal(read.adaptation_complete, false);
   assert.deepEqual(read.gaps, ['unknown required native entry type: mystery_required']);
   assert.equal(
     read.events.some((entry) => entry.event.type === 'adaptation_gap'),

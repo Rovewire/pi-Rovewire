@@ -181,6 +181,7 @@ test('open, pagination, and detail round-trip over the wire', { skip: needsPi },
   assert.equal(first.has_more, true);
   assert.equal(first.latest_cursor, expected.at(-1));
   assert.deepEqual(first.gaps, ['unknown required native entry type: mystery_required']);
+  assert.equal(first.adaptation_complete, false);
 
   const positions = [...first.events.map((entry) => entry.native_position)];
   let cursor = first.next_cursor;
