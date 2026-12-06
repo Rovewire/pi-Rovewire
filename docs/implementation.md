@@ -94,8 +94,12 @@ directory. It does not write into Pi's global configuration.
 ### Recovery and execution
 
 - `PiHostService.recover()` is a stub. There is no journal scan, outbox replay
-  driver, or crash reconciliation on startup. `Outbox.ensure()` and
-  `markTerminal()` exist but are not called by the service.
+  driver, or crash reconciliation on startup. `Outbox.ensure()` exists but is not
+  called by the service; the service stages and acknowledges outbox entries only
+  during a live submit. Restart replay belongs to the Gateway/Core driver once
+  the host-session wire capability is reviewed.
+- A crashed Pi child is dropped from the runtime map through its exit hook, so
+  the next `submit` spawns a fresh process and re-reads the durable session file.
 - A duplicate `submit` with the same request ID returns the stored journal state
   through `fromRecord()` with empty `events`, `cursor: 0`, and no outcome. It does
   not replay the original response.
@@ -115,8 +119,10 @@ directory. It does not write into Pi's global configuration.
   lock, so a second Pi process can open the same file.
 - The design requires an explicit operator attestation before taking over a
   closed session. `open` requires an explicit `operator_closed` attestation for a
-  discovered session, and `submit` only adopts from an attestation recorded by
-  that write open.
+  discovered session. `submit` does not accept an attestation: it requires that
+  the calling peer already performed the write open and is recorded as
+  `write_peer`, and that the peer still holds the workspace create/execution
+  grant. A read grant alone cannot write or submit.
 - `SessionLease.heartbeat()` exists but is never called. `acquire()` treats a
   lease as busy while the recorded owner PID is alive, even with a stale
   heartbeat, so another adapter cannot take over a live session through expiry.
@@ -135,9 +141,10 @@ directory. It does not write into Pi's global configuration.
 
 - Unknown native entry types are fail-closed: only a fixed allowlist of optional
   types (`model_change`, `thinking_level_change`, `usage`, `label`,
-  `session_info`, `custom`, `custom_message`, `compaction`, `branch_summary`) is
-  skipped. Any other non-message type stops projection at that entry and reports
-  an `unknown required native entry type` gap. There is no capability negotiation
+  `session_info`, `custom`, `custom_message`, `compaction`, `branch_summary`,
+  `context_edit`) is skipped or reported as a host event. Any other non-message
+  type stops projection at that entry and reports an
+  `unknown required native entry type` gap. There is no capability negotiation
   that could mark a future type optional.
 - Unknown message roles also stop projection; they are not treated as optional.
 - Only the active branch (leaf plus `parentId` chain) is projected. A malformed
@@ -151,13 +158,17 @@ directory. It does not write into Pi's global configuration.
   off by default.
 - Tool summaries are bounded plain text; raw arguments/results exist only in the
   local detail store. Details over 1 MiB are dropped and reported as gaps. A
-  repeated `toolCallId` produces one durable tool event.
+  repeated `toolCallId` produces one durable tool event. Unresolved calls stay
+  live-only; the durable event is positioned at the result entry so it is still
+  delivered to a reader whose cursor already passed the call position.
 - `native_position` is the full-file native entry index (not the active-branch
   index) times 10000 plus a sub-offset, so appending metadata or switching
   branches does not move an existing entry. It is still not a Core cursor:
   compaction rewrites can renumber entries.
-- `context_edit` entries are host-only. A null replacement omits the target from
-  model context and projection; a replacement substitutes the target's content.
+- `context_edit` entries are host-only and never rewrite an already-published
+  entry. Projection keeps the original message content and emits a
+  `pi.context_edit.v1` host event with the target and whether it was omitted or
+  replaced; this keeps cursors append-only.
   `bashExecution`, `branchSummary`, and `compactionSummary` messages are skipped
   without stopping history.
 - Fatal adaptation gaps (unknown required entry type or unknown message role)
@@ -194,9 +205,13 @@ directory. It does not write into Pi's global configuration.
 - `catalog`, `open`, and `create` require the optional peer
   `@earendil-works/pi-coding-agent` unless `piPackageEntry` points at its
   `dist/index.js`. Without it, discovery fails with `gateway_unavailable`.
-- `host.test.ts` skips when the Pi package cannot be resolved.
-- Only Windows has been verified against Pi 1.8.0. CI covers Node 22/24 on Linux
-  for type-check, build, and the non-real test suites.
+- `host.test.ts` skips when the Pi package cannot be resolved. The package is a
+  pinned dev dependency, so `npm ci` installs it and CI runs the host and
+  contract suites.
+- Only Windows has been verified against a real Pi 1.8.0 process. CI covers
+  Node 22/24 on Linux for type-check, build, host/contract tests with the Pi
+  package installed, and the non-real suites; it does not run the opt-in real
+  Pi provider tests.
 - `tests/real-pi.test.ts` and `tests/real-host.test.ts` resolve the installed Pi
   package by Node resolution, then the local pnpm store. Set `PI_ROVEWIRE_CLI`
   and `PI_ROVEWIRE_PACKAGE` on a machine with an unusual install location.
@@ -205,11 +220,12 @@ directory. It does not write into Pi's global configuration.
 ### Test coverage
 
 - Covered: persistence (outbox, journal, lease), projection, profile validation,
-  host behaviour with a fake runtime, revocation, live-delta draining, the
-  loopback server/client transport, and two opt-in real Pi tests (runtime-level
-  and host-level).
-- Not covered: server restart with a live client, Gateway/DSH integration, and
-  Linux/macOS real Pi execution.
+  host behaviour with a fake runtime, read-vs-write grants, revocation,
+  concurrent-create fingerprints, crashed-runtime replacement, isolation flags,
+  live-delta draining, the loopback server/client transport, and two opt-in real
+  Pi tests (runtime-level and host-level).
+- Not covered: server restart with a live client, Gateway/DSH integration,
+  journal/outbox replay on adapter restart, and macOS execution.
 - The real Pi tests use an isolated temp workspace, agent dir, session dir, a
   mock OpenAI provider, `--offline`, and the isolation flags. They are skipped
   unless `PI_ROVEWIRE_REAL=1`.

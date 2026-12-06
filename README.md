@@ -20,12 +20,12 @@ loopback protocol:
 | Operation | Behaviour |
 | --- | --- |
 | `catalog` | Lists configured workspaces and Pi sessions discovered through Pi's `SessionManager`. Requires the Pi package (see Requirements). |
-| `open` | Resolves a Pi session file by native ID, verifies its `cwd` against the workspace, projects history, and (in `write` mode) acquires an exclusive session lease. Writing to a discovered session requires an explicit `operator_closed` attestation; other values are rejected. A read grant may continue an open session, while `create` still requires a create grant. |
-| `create` | Spawns Pi with a deterministic session ID, verifies the created ID, writes a binding, and acquires the lease. |
-| `read` | Re-projects the session file, pages by native entry position, and drains the in-memory live buffer exactly once. |
-| `submit` | Checks the journal before the lease so a lost receipt returns the original state. Single-flights runtime creation, rejects while Pi is streaming or compacting, waits for `agent_settled`, diffs projected events by native entry identity, stages and acknowledges outbox entries, and reports the resulting state (with an outcome when execution settles). |
-| `cancel` | Sends `abort` and only reports `cancelled` when `agent_settled.aborted === true` is observed. |
-| `detail` | Reads a SHA-256 addressed tool detail, authorizes every owning session, and re-verifies its digest. `read`/`submit` return only `detail_ref`, never inline raw tool data. |
+| `open` | Resolves a Pi session file by native ID, verifies its `cwd` against the workspace, projects history, and (in `write` mode) acquires an exclusive session lease. A read grant can open history but cannot write; `write` mode and `submit` require the workspace create/execution grant. Writing to a discovered session requires an explicit `operator_closed` attestation; other values are rejected. Only the peer recorded by that write open may submit. |
+| `create` | Spawns Pi with a deterministic session ID, verifies the created ID, writes a binding, and acquires the lease. Requires the workspace create grant. |
+| `read` | Re-projects the session file, pages by native entry position, and drains the in-memory live buffer exactly once. Reports `adaptation_complete: false` after a fatal native gap. |
+| `submit` | Checks the journal before the lease so a lost receipt returns the original state. Requires an existing write open by the same peer and the create/execution grant. Single-flights runtime creation, rejects while Pi is streaming or compacting, waits for `agent_settled`, diffs projected events by native entry identity, stages and acknowledges outbox entries, and reports the resulting state (with an outcome when execution settles). |
+| `cancel` | Sends `abort` and only reports `cancelled` when `agent_settled.aborted === true` is observed for the matching live run. |
+| `detail` | Reads a SHA-256 addressed tool detail, authorizes an owning session the peer can read, and re-verifies its digest. `read`/`submit` return only `detail_ref`, never inline raw tool data. |
 | `lookup` | Returns the stored request-journal record without re-executing the prompt. |
 
 Implementation coverage in this tree:
@@ -163,15 +163,17 @@ model.
   `approval_policy: "never"`. The adapter does **not** claim to disable an
   approval feature; it states that Pi cannot enforce one over this interface.
   Guardrails therefore come from the explicit tool allowlist and the workspace
-  grant. When no tool list is configured or a profile requests no tools, the
+  grant. When neither the operator nor the submitted profile names any tools, the
   adapter passes `--no-tools` instead of inheriting Pi's default shell/edit
   tools. A caller profile may narrow the operator `tools` list but never widen
-  it. `--no-approve` is Pi's flag for ignoring project-local configuration files,
+  it; with no operator list, the profile's explicit list is the boundary.
+  `--no-approve` is Pi's flag for ignoring project-local configuration files,
   not a tool-approval switch. A workspace grant is an authorization boundary,
   **not** an OS sandbox.
 - **Child environment.** The adapter strips `PI_ROVEWIRE_*` variables, including
-  its bearer token, before spawning Pi. Provider credentials still need to be
-  provisioned deliberately for the isolated agent directory.
+  its bearer token, from both the inherited environment and caller-supplied
+  `env` before spawning Pi. Provider credentials still need to be provisioned
+  deliberately for the isolated agent directory.
 - **Lease limitation.** The session lease is an advisory file under `stateDir`.
   It protects against a second adapter using the same state directory, not
   against an external Pi process: Pi has no session-file lock, and the adapter
@@ -183,13 +185,21 @@ model.
   heartbeat, so hosts should not reuse the same PID assumption across containers.
 - **Final-only durable streaming.** Durable history contains only final Pi
   entries. `message_update` deltas and tool progress are ephemeral in-memory live
-  hints, capped at 512 events, never assigned a cursor, and never replayed. Each
-  read drains the live buffer once, so a reconnecting reader cannot duplicate
-  streamed fragments; canonical history remains the source of truth.
+  hints, capped at 512 events, never assigned a cursor, and never replayed. A
+  tool call enters durable history once its result entry exists, positioned at
+  that result so a reader past the call position still receives the terminal
+  state. Each read drains the live buffer once, so a reconnecting reader cannot
+  duplicate streamed fragments; canonical history remains the source of truth.
+- **Append-only history.** A later `context_edit` is reported as a
+  `pi.context_edit.v1` host event and never rewrites the content already
+  published at an earlier position.
 - **Uncertain outcomes are not retried.** If a prompt may have reached Pi but
   completion cannot be proven, the request is stored as `outcome_unknown` and is
-  never automatically resubmitted. `recover()` is currently a stub; recovery is
-  expected to be driven by the Gateway/Core, which does not exist here yet.
+  never automatically resubmitted. `recover()` is currently a stub: it neither
+  scans the journal nor replays the outbox on adapter restart. That restart
+  replay must be implemented by the Gateway/Core driver once the host-session
+  wire capability is reviewed; this adapter only stages and acknowledges outbox
+  entries.
 - **Cancellation scope.** `cancel` needs the Pi runtime held by the current
   service process and matching journal evidence. After a restart, or without
   `agent_settled.aborted`, it returns `unsupported_capability` or
