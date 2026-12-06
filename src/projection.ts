@@ -100,21 +100,6 @@ export function selectActiveBranch(
   return chain.reverse();
 }
 
-/**
- * Pi keeps edits in the session log instead of mutating earlier entries.
- * A null replacement removes the target from model context; a value replaces
- * only its content. The latest edit for a target wins.
- */
-export function contextEdits(entries: readonly PiSessionEntry[]): Map<string, PiSessionEntry> {
-  const edits = new Map<string, PiSessionEntry>();
-  for (const entry of entries) {
-    if (entry.type !== 'context_edit') continue;
-    if (typeof entry.targetId !== 'string') continue;
-    edits.set(entry.targetId, entry);
-  }
-  return edits;
-}
-
 export function projectSession(
   entries: readonly PiSessionEntry[],
   options: Partial<ProjectionOptions> = {}
@@ -127,25 +112,10 @@ export function projectSession(
   };
   const events: ProjectedEvent[] = [];
   const gaps: string[] = [];
-  const edits = contextEdits(entries);
 
-  const messageOf = (entry: PiSessionEntry): PiEntryMessage | undefined => {
-    const message = entry.message;
-    if (!message) return undefined;
-    const edit = edits.get(entry.id);
-    if (!edit) return message;
-    const replacement = edit.replacement as { content?: unknown } | null | undefined;
-    if (replacement === null) return undefined;
-    if (replacement && typeof replacement === 'object' && 'content' in replacement) {
-      const content = replacement.content;
-      if (content === undefined) return message;
-      return {
-        ...message,
-        content: content as NonNullable<PiEntryMessage['content']>
-      };
-    }
-    return message;
-  };
+  // Durable history is append-only: a later context_edit must never rewrite an
+  // already-published entry, so projection keeps the original message content.
+  const messageOf = (entry: PiSessionEntry): PiEntryMessage | undefined => entry.message;
 
   const nativePosition = (entry: PiSessionEntry, index: number): number =>
     (opts.nativeIndex?.get(entry.id) ?? index) * POSITION_WIDTH;
@@ -213,7 +183,7 @@ export function projectSession(
 
   const closeStep = () => {
     if (stepId && stepOpen && stepSucceeded) {
-      push(lastStepPosition + 6, `${stepId}:completed`, {
+      push(lastStepPosition + 9999, `${stepId}:completed`, {
         type: 'step_state',
         step_id: stepId,
         state: 'completed'
@@ -308,20 +278,27 @@ export function projectSession(
         }
         emittedToolCalls.add(block.id);
         const result = toolResults.get(block.id);
+        // While a call is unresolved, only the live tool_started hint exists.
+        // Durable history gets exactly one event, at the result entry, so a
+        // reader past the call position still receives the terminal state.
+        if (!result && !opts.settled) continue;
         const status: ToolStatus = result
           ? result.isError
             ? 'failed'
             : 'completed'
-          : !opts.settled
-            ? 'running'
-            : outcome === 'cancelled'
-              ? 'cancelled'
-              : 'failed';
+          : outcome === 'cancelled'
+            ? 'cancelled'
+            : 'failed';
         const name = safeLabel(call.name || 'tool');
         const detail = detailFor(call.arguments, result?.content);
         if (detail.tooLarge) gaps.push(`tool detail for ${name} exceeds the byte limit`);
+        const resultEntry = result ? entries[result.entryIndex] : undefined;
+        const position =
+          result && resultEntry
+            ? nativePosition(resultEntry, result.entryIndex) + 100
+            : call.position;
         push(
-          call.position,
+          position,
           `${call.entryId}:tool:${call.toolCallId}`,
           {
             type: 'tool_call',
@@ -378,6 +355,21 @@ function projectNonMessage(
         render_hint: 'notice'
       });
       return false;
+    case 'context_edit': {
+      const replacement = entry.replacement as { content?: unknown } | null | undefined;
+      push(position + 5, `${entry.id}:context_edit`, {
+        type: 'host_event',
+        host: 'pi',
+        event: 'pi.context_edit.v1',
+        summary: {
+          target: typeof entry.targetId === 'string' ? safeLabel(entry.targetId) : undefined,
+          omitted: replacement === null,
+          replaced: replacement !== null && replacement !== undefined
+        },
+        render_hint: 'notice'
+      });
+      return false;
+    }
     default:
       if (OPTIONAL_ENTRY_TYPES.has(entry.type)) return false;
       gaps.push(`unknown required native entry type: ${safeLabel(entry.type)}`);

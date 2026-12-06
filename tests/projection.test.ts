@@ -408,7 +408,7 @@ test('skips host-only bash execution without truncating later history', () => {
   assert.ok(eventsOfType(events, 'agent_output').some((event) => event.event.text === 'visible answer'));
 });
 
-test('honors context_edit omission and replacement', () => {
+test('reports context edits without rewriting published history', () => {
   const entries = [
     userEntry('u1', 'go'),
     assistantEntry('a1', 'failed attempt', 'error'),
@@ -424,16 +424,43 @@ test('honors context_edit omission and replacement', () => {
     assistantEntry('a3', 'final answer', 'stop')
   ];
 
-  const { events, gaps, fatal } = projectSession(entries);
-  assert.equal(fatal, false);
-  assert.deepEqual(gaps, []);
-  const text = eventsOfType(events, 'agent_output')
+  const first = projectSession(entries, { settled: false });
+  const second = projectSession(entries, { settled: true });
+  assert.equal(first.fatal, false);
+  assert.equal(second.fatal, false);
+  assert.deepEqual(first.gaps, []);
+  const text = eventsOfType(second.events, 'agent_output')
     .map((event) => event.event.text)
     .join('\n');
-  assert.equal(text.includes('failed attempt'), false);
-  assert.equal(text.includes('replaced attempt'), false);
-  assert.equal(text.includes('replacement text'), true);
+  assert.equal(text.includes('failed attempt'), true);
+  assert.equal(text.includes('replaced attempt'), true);
+  assert.equal(text.includes('replacement text'), false);
   assert.equal(text.includes('final answer'), true);
+
+  const edits = eventsOfType(second.events, 'host_event').filter(
+    (event) => event.event.event === 'pi.context_edit.v1'
+  );
+  assert.equal(edits.length, 2);
+  assert.deepEqual(eventsOfType(first.events, 'agent_output'), eventsOfType(second.events, 'agent_output'));
+});
+
+test('positions an unresolved tool only after its result arrives', () => {
+  const call = assistantEntry('a1', [toolCallBlock('call_1', 'read', { path: 'notes.txt' })], 'toolUse');
+  const result = toolResultEntry('t1', 'call_1', [{ type: 'text', text: 'file body' }]);
+  const base = [userEntry('u1', 'go'), call];
+  const complete = [...base, result];
+
+  const running = projectSession(base, { settled: false });
+  assert.equal(eventsOfType(running.events, 'tool_call').length, 0);
+
+  const settled = projectSession(complete, { settled: true });
+  const tool = onlyToolEvent(settled.events);
+  assert.equal(tool.event.status, 'completed');
+  assert.ok(tool.native_position > base.length * 10_000);
+
+  const first = projectSession(complete, { settled: false });
+  const second = projectSession(complete, { settled: true });
+  assert.deepEqual(first.events, second.events);
 });
 
 test('keeps positions stable when later metadata is appended', () => {
@@ -457,15 +484,14 @@ test('keeps positions stable when later metadata is appended', () => {
   assert.deepEqual(stepOf(first), stepOf(second));
 });
 
-test('projects an unresolved tool as running until settlement', () => {
+test('projects an unresolved tool only after terminal evidence', () => {
   const entries = [
     userEntry('u1', 'go'),
     assistantEntry('a1', [toolCallBlock('call_1', 'bash', { command: 'sleep 1' })], 'toolUse')
   ];
 
   const running = projectSession(entries, { settled: false });
-  const tool = onlyToolEvent(running.events);
-  assert.equal(tool.event.status, 'running');
+  assert.equal(eventsOfType(running.events, 'tool_call').length, 0);
   assert.equal(
     eventsOfType(running.events, 'step_state').some((event) => event.event.state === 'completed'),
     false
