@@ -1,7 +1,7 @@
 import { createRequire } from 'node:module';
 import { mkdir, mkdtemp, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { OpenRuntimeOptions, PiRuntime, RuntimeFactory } from '../../src/pi/runtime.js';
 import type { PiRpcRecord, PiSessionEntry, PiSessionState } from '../../src/types.js';
 
@@ -27,6 +27,7 @@ export class FakeRuntime implements PiRuntime {
   readonly promptCalls: string[] = [];
   readonly entryList: PiSessionEntry[];
   readonly listeners = new Set<(record: PiRpcRecord) => void>();
+  readonly exitListeners = new Set<() => void>();
   readonly sessionId: string;
   readonly sessionFile: string;
   readonly workspace: string | undefined;
@@ -99,9 +100,18 @@ export class FakeRuntime implements PiRuntime {
     });
   }
 
-  waitForSettled(_timeoutMs = 30_000): Promise<PiRpcRecord> {
-    return new Promise((resolve) => {
-      this.waiters.push(resolve);
+  waitForSettled(timeoutMs = 30_000): Promise<PiRpcRecord> {
+    return new Promise((resolve, reject) => {
+      const waiter = (record: PiRpcRecord) => {
+        clearTimeout(timer);
+        resolve(record);
+      };
+      const timer = setTimeout(() => {
+        const index = this.waiters.indexOf(waiter);
+        if (index >= 0) this.waiters.splice(index, 1);
+        reject(new Error('timed out waiting for agent_settled'));
+      }, timeoutMs);
+      this.waiters.push(waiter);
     });
   }
 
@@ -112,9 +122,21 @@ export class FakeRuntime implements PiRuntime {
     };
   }
 
+  onExit(listener: () => void): () => void {
+    this.exitListeners.add(listener);
+    return () => {
+      this.exitListeners.delete(listener);
+    };
+  }
+
+  exit(): void {
+    for (const listener of [...this.exitListeners]) listener();
+  }
+
   async close(): Promise<void> {
     this.closeCalls += 1;
     this.listeners.clear();
+    this.exitListeners.clear();
   }
 
   async nativeSessionId(): Promise<string> {
@@ -377,11 +399,22 @@ export async function detectPiPackageEntry(): Promise<PiPackageDetection> {
   if (explicit && (await exists(explicit))) return { entry: explicit, reason: undefined };
   try {
     const require = createRequire(import.meta.url);
-    const entry = require.resolve('@earendil-works/pi-coding-agent', { paths: [process.cwd()] });
-    return { entry, reason: undefined };
+    for (const specifier of [
+      '@earendil-works/pi-coding-agent',
+      '@earendil-works/pi-coding-agent/dist/index.js'
+    ]) {
+      try {
+        const entry = require.resolve(specifier, { paths: [process.cwd()] });
+        return { entry, reason: undefined };
+      } catch {
+        // Try the next documented entry point.
+      }
+    }
   } catch {
-    // Fall through to the local pnpm store lookup used by the development machine.
+    // Fall through to the local node_modules and pnpm store lookups.
   }
+  const localEntry = await findLocalPackageEntry();
+  if (localEntry) return { entry: localEntry, reason: undefined };
   const localAppData = process.env.LOCALAPPDATA;
   if (localAppData) {
     const entry = await findInPnpmStore(join(localAppData, 'pnpm', 'store'));
@@ -391,6 +424,24 @@ export async function detectPiPackageEntry(): Promise<PiPackageDetection> {
     entry: undefined,
     reason: 'set PI_PACKAGE_ENTRY to an installed @earendil-works/pi-coding-agent dist/index.js'
   };
+}
+
+async function findLocalPackageEntry(): Promise<string | undefined> {
+  let current = process.cwd();
+  for (;;) {
+    const candidate = join(
+      current,
+      'node_modules',
+      '@earendil-works',
+      'pi-coding-agent',
+      'dist',
+      'index.js'
+    );
+    if (await exists(candidate)) return candidate;
+    const parent = dirname(current);
+    if (parent === current) return undefined;
+    current = parent;
+  }
 }
 
 async function findInPnpmStore(store: string): Promise<string | undefined> {

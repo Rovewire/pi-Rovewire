@@ -155,8 +155,7 @@ export class LocalHostServer {  private server: Server | undefined;
         return this.options.host.create(peer, {
           workspace_id: request.workspace_id,
           request_id: request.request_id,
-          ...(request.profile_json ? { profile_json: request.profile_json } : {}),
-          ...(request.attestation ? { attestation: request.attestation } : {})
+          ...(request.profile_json ? { profile_json: request.profile_json } : {})
         });
       case 'read':
         return this.options.host.read(peer, request.session_id, request.after, request.max_entries ?? 64);
@@ -166,8 +165,7 @@ export class LocalHostServer {  private server: Server | undefined;
           request.session_id,
           request.request_id,
           request.prompt,
-          request.profile_json,
-          request.attestation
+          request.profile_json
         );
       case 'cancel':
         return this.options.host.cancel(peer, request.session_id, request.attempt_id, request.request_id);

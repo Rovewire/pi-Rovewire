@@ -9,6 +9,7 @@ export interface PiRuntime {
   abort(): Promise<void>;
   waitForSettled(timeoutMs?: number): Promise<PiRpcRecord>;
   onEvent(listener: (record: PiRpcRecord) => void): () => void;
+  onExit(listener: () => void): () => void;
   close(): Promise<void>;
   nativeSessionId(): Promise<string>;
 }
@@ -79,6 +80,14 @@ export class RpcPiRuntime implements PiRuntime {
 
   onEvent(listener: (record: PiRpcRecord) => void): () => void {
     return this.process.onEvent(listener);
+  }
+
+  onExit(listener: () => void): () => void {
+    const handler = () => listener();
+    this.process.on('exit', handler);
+    return () => {
+      this.process.off('exit', handler);
+    };
   }
 
   async close(): Promise<void> {

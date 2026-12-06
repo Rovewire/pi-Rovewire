@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { isAbsolute, join } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { canonicalJson, oneLine, safeLabel, sha256Hex } from './canonical.js';
 import { HostError, asHostError } from './errors.js';
 import { RequestJournal } from './journal.js';
@@ -91,7 +91,6 @@ export interface CreateRequest {
   workspace_id: string;
   request_id: string;
   profile_json?: string;
-  attestation?: LeaseAttestation;
 }
 
 export interface ReadResult {
@@ -141,6 +140,7 @@ export class PiHostService {
   private readonly runtimes = new Map<string, PiRuntime>();
   private readonly live = new Map<string, LiveEvent[]>();
   private readonly unsubscribers = new Map<string, () => void>();
+  private readonly exitUnsubscribers = new Map<string, () => void>();
   private readonly journal: RequestJournal;
   private readonly lease: SessionLease;
   private readonly outbox: Outbox;
@@ -150,7 +150,10 @@ export class PiHostService {
   private readonly runtimeOpens = new Map<string, Promise<PiRuntime>>();
   private readonly runtimeProfiles = new Map<string, string>();
   private readonly leasedSessions = new Set<string>();
-  private readonly createFlights = new Map<string, Promise<OpenResult>>();
+  private readonly createFlights = new Map<
+    string,
+    { fingerprint: string; promise: Promise<OpenResult> }
+  >();
   private closing = false;
   // Journal updates for one request are serialized so submit and cancel cannot
   // race the atomic file replacement.
@@ -167,6 +170,7 @@ export class PiHostService {
       }
     }
     const ids = new Set<string>();
+    const paths = new Set<string>();
     for (const workspace of config.workspaces) {
       if (!workspace.id || ids.has(workspace.id)) {
         throw new HostError('invalid_request', 'workspace ids must be present and unique');
@@ -175,6 +179,14 @@ export class PiHostService {
       if (!workspace.path || !isAbsolute(workspace.path)) {
         throw new HostError('invalid_request', `workspace ${workspace.id} path must be absolute`);
       }
+      const normalized =
+        process.platform === 'win32'
+          ? resolve(workspace.path).toLowerCase()
+          : resolve(workspace.path);
+      if (paths.has(normalized)) {
+        throw new HostError('invalid_request', 'workspace paths must be unique');
+      }
+      paths.add(normalized);
     }
     this.journal = new RequestJournal(join(config.stateDir, 'requests'));
     this.lease = new SessionLease(join(config.stateDir, 'leases'));
@@ -211,7 +223,14 @@ export class PiHostService {
   }
 
   async open(peer: string, request: OpenRequest): Promise<OpenResult> {
+    const mode = request.mode ?? 'read';
+    if (mode !== 'read' && mode !== 'write') {
+      throw new HostError('invalid_request', 'open mode must be read or write');
+    }
     const workspace = this.requireWorkspace(peer, request.workspace_id);
+    if (mode === 'write' && !this.canCreate(peer, workspace)) {
+      throw new HostError('grant_denied', 'workspace does not allow execution for this peer');
+    }
     const sessionPath = await findSessionPath(
       request.native_session_id,
       workspace.path,
@@ -241,7 +260,7 @@ export class PiHostService {
       binding.session_file = sessionPath;
       await this.saveBinding(binding);
     }
-    if ((request.mode ?? 'read') === 'write') {
+    if (mode === 'write') {
       const requested = request.attestation;
       if (requested !== undefined && requested !== 'operator_closed') {
         throw new HostError(
@@ -291,16 +310,28 @@ export class PiHostService {
   }
 
   async create(peer: string, request: CreateRequest): Promise<OpenResult> {
+    if (this.closing) {
+      throw new HostError('gateway_unavailable', 'the adapter is shutting down');
+    }
     const workspace = this.requireWorkspace(peer, request.workspace_id);
     if (!this.canCreate(peer, workspace)) {
       throw new HostError('grant_denied', 'workspace does not allow new sessions for this peer');
     }
+    const profile = this.parseProfile(request.profile_json, workspace.id);
     const nativeId = this.createdNativeId(peer, workspace.id, request.request_id);
     const sessionId = this.localSessionId(workspace.id, nativeId);
+    const fingerprint = sha256Hex(
+      canonicalJson({ workspace_id: workspace.id, request_id: request.request_id, profile: profile.profile })
+    );
     const pending = this.createFlights.get(sessionId);
-    if (pending) return pending;
+    if (pending) {
+      if (pending.fingerprint !== fingerprint) {
+        throw new HostError('conflict', 'create request ID was reused with a different fingerprint');
+      }
+      return pending.promise;
+    }
     const work = this.createInner(peer, request);
-    this.createFlights.set(sessionId, work);
+    this.createFlights.set(sessionId, { fingerprint, promise: work });
     try {
       return await work;
     } finally {
@@ -469,10 +500,9 @@ export class PiHostService {
     sessionId: string,
     requestId: string,
     prompt: string,
-    profileJson: string | undefined,
-    attestation?: LeaseAttestation
+    profileJson: string | undefined
   ): Promise<SubmitResult> {
-    const work = this.submitInner(peer, sessionId, requestId, prompt, profileJson, attestation);
+    const work = this.submitInner(peer, sessionId, requestId, prompt, profileJson);
     this.inflightSubmits.add(work);
     try {
       return await work;
@@ -486,8 +516,7 @@ export class PiHostService {
     sessionId: string,
     requestId: string,
     prompt: string,
-    profileJson: string | undefined,
-    attestation?: LeaseAttestation
+    profileJson: string | undefined
   ): Promise<SubmitResult> {
     if (!requestId || requestId.length > 128) {
       throw new HostError('invalid_request', 'request_id is required');
@@ -500,6 +529,15 @@ export class PiHostService {
     }
     const binding = await this.requireBinding(peer, sessionId);
     const workspace = this.requireWorkspace(peer, binding.workspace_id);
+    if (!this.canCreate(peer, workspace)) {
+      throw new HostError('grant_denied', 'workspace does not allow execution for this peer');
+    }
+    if (binding.write_peer !== peer) {
+      throw new HostError(
+        'session_not_exclusive',
+        'submit requires a write open by this peer before execution'
+      );
+    }
 
     let profile: { profile: PiAgentProfile; digest: string };
     if (profileJson === undefined && binding.profile) {
@@ -535,22 +573,12 @@ export class PiHostService {
       return this.fromRecord(existing);
     }
 
-    if (attestation !== undefined && attestation !== 'operator_closed') {
-      throw new HostError(
-        'session_not_exclusive',
-        'submit only accepts the operator_closed attestation'
-      );
-    }
     await this.lease.assertOwned(sessionId, this.owner).catch(async () => {
-      const adopt =
-        attestation ??
-        (binding.attestation === 'adapter_created' || binding.write_peer === peer
-          ? binding.attestation
-          : undefined);
+      const adopt = binding.attestation;
       if (!adopt) {
         throw new HostError(
           'session_not_exclusive',
-          'submit requires an adapter-owned lease or explicit operator_closed adoption'
+          'submit requires an adapter-owned lease or a recorded write open'
         );
       }
       await this.lease.acquire(sessionId, this.owner, adopt, this.config.leaseTtlMs);
@@ -710,6 +738,13 @@ export class PiHostService {
     if (this.activeAttempts.get(sessionId) !== attemptId) {
       throw new HostError('conflict', 'the target attempt is no longer the active run');
     }
+    // Pi's abort is a no-op on an idle agent and emits no settlement, so an
+    // already-finished run must be rejected instead of waiting for a 30 s
+    // timeout.
+    const state = await runtime.state();
+    if (!state.is_streaming) {
+      throw new HostError('conflict', 'the target run is no longer streaming');
+    }
     const settledPromise = runtime.waitForSettled(30_000);
     settledPromise.catch(() => undefined);
     try {
@@ -792,6 +827,7 @@ export class PiHostService {
       }
       this.runtimes.clear();
       this.unsubscribers.clear();
+      this.exitUnsubscribers.clear();
       this.runtimeProfiles.clear();
     };
     await closeRuntimes();
@@ -901,6 +937,10 @@ export class PiHostService {
       ...(tools ? { tools } : {})
     };
     const runtime = await this.factory(open);
+    if (this.closing) {
+      await runtime.close().catch(() => undefined);
+      throw new HostError('gateway_unavailable', 'the adapter is shutting down');
+    }
     const state = await runtime.state();
     const sessionId = this.localSessionId(
       this.workspaceIdForPath(options.workspace),
@@ -928,6 +968,12 @@ export class PiHostService {
       this.live.set(sessionId, buffer);
     });
     this.unsubscribers.set(sessionId, unsubscribe);
+    const offExit = runtime.onExit(() => {
+      // A crashed child leaves the runtime map unusable; drop it so the next
+      // submit spawns a fresh Pi and reads the durable session file.
+      this.removeRuntime(runtime);
+    });
+    this.exitUnsubscribers.set(sessionId, offExit);
   }
 
   private removeRuntime(runtime: PiRuntime): void {
@@ -935,6 +981,8 @@ export class PiHostService {
       if (candidate !== runtime) continue;
       this.unsubscribers.get(sessionId)?.();
       this.unsubscribers.delete(sessionId);
+      this.exitUnsubscribers.get(sessionId)?.();
+      this.exitUnsubscribers.delete(sessionId);
       this.runtimes.delete(sessionId);
       this.runtimeProfiles.delete(sessionId);
       this.live.delete(sessionId);

@@ -96,7 +96,14 @@ export class RequestJournal {
   }
 
   async lookup(requester: string, sessionId: string, requestId: string): Promise<RequestRecord | undefined> {
-    return readJson<RequestRecord>(this.path(requester, sessionId, requestId));
+    try {
+      return await readJson<RequestRecord>(this.path(requester, sessionId, requestId));
+    } catch (error) {
+      // The no-hardlink exclusive-create fallback publishes the path before
+      // its JSON is complete; a concurrent lookup must not crash.
+      if (error instanceof SyntaxError) return undefined;
+      throw error;
+    }
   }
 
   async remove(requester: string, sessionId: string, requestId: string): Promise<void> {

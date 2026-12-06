@@ -510,12 +510,60 @@ test('external write adoption only accepts operator_closed', { skip: needsPi }, 
     hostError('session_not_exclusive')
   );
   const { sessionId } = await openSession(host, env, 'alice', 'write');
-  await assert.rejects(
-    host.submit('alice', sessionId, 'bad-attestation', 'hello', undefined, 'adapter_created' as LeaseAttestation),
-    hostError('session_not_exclusive')
-  );
+  assert.equal(sessionId.length > 0, true);
   assert.equal(factory.promptCount, 0);
 });
+
+test(
+  'a read grant cannot write, and only the write peer may submit',
+  { skip: needsPi },
+  async (t) => {
+    const env = await createTestEnvironment();
+    const factory = new FakeRuntimeFactory({
+      sessionId: env.sessionId,
+      entries: writableSyntheticEntries(),
+      onPrompt: (message, runtime) => {
+        runtime.append(...turnEntries(1, message));
+        runtime.settle({ type: 'agent_settled', aborted: false });
+      }
+    });
+    const host = hostFor(env, factory);
+    t.after(async () => {
+      await host.close();
+      await rm(env.root, { recursive: true, force: true });
+    });
+
+    const workspace = host.config.workspaces[0];
+    assert.ok(workspace);
+    workspace.read_peers = ['alice', 'bob'];
+
+    const readOpen = await host.open('bob', {
+      workspace_id: 'ws-a',
+      native_session_id: env.sessionId,
+      mode: 'read'
+    });
+    await assert.rejects(
+      host.open('bob', {
+        workspace_id: 'ws-a',
+        native_session_id: env.sessionId,
+        mode: 'write',
+        attestation: 'operator_closed'
+      }),
+      hostError('grant_denied')
+    );
+    await assert.rejects(
+      host.submit('bob', readOpen.session_id, 'bob-write', 'must not execute', undefined),
+      hostError('grant_denied')
+    );
+
+    const writeOpen = await openSession(host, env, 'alice', 'write');
+    await assert.rejects(
+      host.submit('bob', writeOpen.sessionId, 'bob-write-2', 'must not execute', undefined),
+      hostError('grant_denied')
+    );
+    assert.equal(factory.promptCount, 0);
+  }
+);
 
 test('close releases a lease acquired by a write open', { skip: needsPi }, async (t) => {
   const env = await createTestEnvironment();
@@ -580,6 +628,35 @@ test('create is idempotent and denies peers without a create grant', { skip: nee
   );
 });
 
+test('concurrent create rejects a different fingerprint for the same request', { skip: needsPi }, async (t) => {
+  const env = await createTestEnvironment();
+  const factory = new FakeRuntimeFactory();
+  const base = factory.factory;
+  const host = hostFor(env, factory, {
+    runtimeFactory: async (options) => {
+      await delay(50);
+      return base(options);
+    }
+  });
+  t.after(async () => {
+    await host.close();
+    await rm(env.root, { recursive: true, force: true });
+  });
+
+  const profile = (thinking: string) =>
+    JSON.stringify({ schema: 'rovewire.agent-profile.v1', workspace_id: 'ws-a', thinking });
+  const results = await Promise.allSettled([
+    host.create('alice', { workspace_id: 'ws-a', request_id: 'race-1', profile_json: profile('low') }),
+    host.create('alice', { workspace_id: 'ws-a', request_id: 'race-1', profile_json: profile('high') })
+  ]);
+  assert.equal(results.filter((item) => item.status === 'fulfilled').length, 1);
+  const rejected = results.find((item) => item.status === 'rejected');
+  assert.ok(rejected && rejected.status === 'rejected');
+  assert.ok(rejected.reason instanceof HostError);
+  assert.equal(rejected.reason.code, 'conflict');
+  assert.equal(factory.calls.length, 1);
+});
+
 test('revocation removes catalog, history, detail, and submit without executing', { skip: needsPi }, async (t) => {
   const env = await createTestEnvironment();
   const factory = new FakeRuntimeFactory({
@@ -625,6 +702,34 @@ test('revocation removes catalog, history, detail, and submit without executing'
     hostError('grant_denied')
   );
   assert.equal(factory.promptCount, 1);
+});
+
+test('a crashed Pi runtime is dropped and replaced on the next submit', { skip: needsPi }, async (t) => {
+  const env = await createTestEnvironment();
+  const factory = new FakeRuntimeFactory({
+    sessionId: env.sessionId,
+    entries: writableSyntheticEntries(),
+    onPrompt: (message, runtime) => {
+      runtime.append(...turnEntries(1, message));
+      runtime.settle({ type: 'agent_settled', aborted: false });
+    }
+  });
+  const host = hostFor(env, factory);
+  t.after(async () => {
+    await host.close();
+    await rm(env.root, { recursive: true, force: true });
+  });
+
+  const { sessionId } = await openSession(host, env, 'alice', 'write');
+  await host.submit('alice', sessionId, 'crash-1', 'first', undefined);
+  const crashed = factory.lastRuntime;
+  assert.ok(crashed);
+  crashed.exit();
+
+  const second = await host.submit('alice', sessionId, 'crash-2', 'second', undefined);
+  assert.equal(second.state, 'completed');
+  assert.equal(factory.calls.length, 2);
+  assert.equal(factory.promptCount, 2);
 });
 
 test('live deltas are delivered once and never enter durable history', { skip: needsPi }, async (t) => {

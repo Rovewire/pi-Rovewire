@@ -68,7 +68,10 @@ export class PiRpcProcess extends EventEmitter {
       if (key.startsWith('PI_ROVEWIRE_')) continue;
       childEnv[key] = value;
     }
-    Object.assign(childEnv, options.env ?? {});
+    for (const [key, value] of Object.entries(options.env ?? {})) {
+      if (key.startsWith('PI_ROVEWIRE_')) continue;
+      childEnv[key] = value;
+    }
     if (options.offline !== false) childEnv.PI_OFFLINE = '1';
     try {
       this.child = spawn(command, finalArgs, {

@@ -15,7 +15,6 @@ export type HostSessionRequest =
       workspace_id: string;
       request_id: string;
       profile_json?: string;
-      attestation?: LeaseAttestation;
     }
   | { op: 'read'; session_id: string; after: number; max_entries?: number }
   | {
@@ -24,7 +23,6 @@ export type HostSessionRequest =
       request_id: string;
       prompt: string;
       profile_json?: string;
-      attestation?: LeaseAttestation;
     }
   | { op: 'cancel'; session_id: string; attempt_id: string; request_id: string }
   | { op: 'detail'; reference: string; expected_digest?: string }
