@@ -1,0 +1,711 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { readFile, readdir, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { HostError, type HostErrorCode } from '../src/errors.js';
+import type { LeaseAttestation } from '../src/lease.js';
+import { PiHostService, type PiHostConfig } from '../src/host.js';
+import { isSafeId } from '../src/canonical.js';
+import type { RequestRecord } from '../src/types.js';
+import {
+  FakeRuntime,
+  FakeRuntimeFactory,
+  PRIVATE_MARKER,
+  createTestEnvironment,
+  detectPiPackageEntry,
+  readDetailFiles,
+  syntheticEntries,
+  turnEntries,
+  writableSyntheticEntries,
+  type TestEnvironment
+} from './support/fake-runtime.js';
+
+const pi = await detectPiPackageEntry();
+const needsPi = pi.entry ? false : (pi.reason ?? 'missing @earendil-works/pi-coding-agent');
+
+function hostFor(
+  env: TestEnvironment,
+  factory: FakeRuntimeFactory,
+  overrides: Partial<PiHostConfig> = {}
+): PiHostService {
+  return new PiHostService({
+    workspaces: [
+      {
+        id: 'ws-a',
+        title: 'Workspace A',
+        path: env.workspace,
+        read_peers: ['alice'],
+        create_peers: ['alice']
+      },
+      {
+        id: 'ws-b',
+        title: 'Workspace B',
+        path: env.otherWorkspace,
+        read_peers: ['bob'],
+        create_peers: []
+      }
+    ],
+    sessionDir: env.sessionDir,
+    agentDir: env.agentDir,
+    stateDir: env.stateDir,
+    piCli: 'fake-pi-not-executed',
+    ...(pi.entry ? { piPackageEntry: pi.entry } : {}),
+    runtimeFactory: factory.factory,
+    ...overrides
+  });
+}
+
+function hostError(code: HostErrorCode) {
+  return (error: unknown): boolean => {
+    assert.ok(error instanceof HostError, `expected HostError, received ${String(error)}`);
+    assert.equal(error.code, code);
+    return true;
+  };
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForAttempt(
+  host: PiHostService,
+  peer: string,
+  sessionId: string,
+  requestId: string
+): Promise<string> {
+  for (let attempt = 0; attempt < 5000; attempt += 1) {
+    const record = await host.lookup(peer, sessionId, requestId);
+    if (record?.attempt_id) return record.attempt_id;
+    await delay(2);
+  }
+  throw new Error(`request ${requestId} never reached the running state`);
+}
+
+async function waitForPrompt(
+  getRuntime: () => FakeRuntime | undefined,
+  expected = 1
+): Promise<void> {
+  for (let attempt = 0; attempt < 5000; attempt += 1) {
+    const runtime = getRuntime();
+    if (runtime && runtime.promptCalls.length >= expected) return;
+    await delay(2);
+  }
+  throw new Error(`prompt was not called ${expected} time(s)`);
+}
+
+async function openSession(
+  host: PiHostService,
+  env: TestEnvironment,
+  peer = 'alice',
+  mode: 'read' | 'write' = 'read'
+): Promise<{ sessionId: string; cursor: number }> {
+  const opened = await host.open(peer, {
+    workspace_id: 'ws-a',
+    native_session_id: env.sessionId,
+    ...(mode === 'write' ? { mode, attestation: 'operator_closed' as const } : {})
+  });
+  return { sessionId: opened.session_id, cursor: opened.cursor };
+}
+
+test('catalog exposes only workspaces and sessions readable by the peer', { skip: needsPi }, async (t) => {
+  const env = await createTestEnvironment();
+  const factory = new FakeRuntimeFactory({ sessionId: env.sessionId });
+  const host = hostFor(env, factory);
+  t.after(async () => {
+    await host.close();
+    await rm(env.root, { recursive: true, force: true });
+  });
+
+  const alice = await host.catalog('alice');
+  assert.deepEqual(
+    alice.workspaces.map((workspace) => workspace.workspace_id),
+    ['ws-a']
+  );
+  assert.equal(alice.workspaces[0]?.can_create, true);
+  assert.equal(alice.sessions.length, 1);
+  assert.equal(alice.sessions[0]?.native_session_id, env.sessionId);
+  assert.equal(alice.sessions[0]?.workspace_id, 'ws-a');
+
+  const bob = await host.catalog('bob');
+  assert.deepEqual(
+    bob.workspaces.map((workspace) => workspace.workspace_id),
+    ['ws-b']
+  );
+  assert.equal(bob.workspaces[0]?.can_create, false);
+  assert.deepEqual(bob.sessions, []);
+
+  const carol = await host.catalog('carol');
+  assert.deepEqual(carol.workspaces, []);
+  assert.deepEqual(carol.sessions, []);
+});
+
+test('read and write opens report cursor zero; only write open takes a lease', { skip: needsPi }, async (t) => {
+  const env = await createTestEnvironment();
+  const factory = new FakeRuntimeFactory({ sessionId: env.sessionId });
+  const host = hostFor(env, factory);
+  t.after(async () => {
+    await host.close();
+    await rm(env.root, { recursive: true, force: true });
+  });
+
+  const readOpen = await host.open('alice', {
+    workspace_id: 'ws-a',
+    native_session_id: env.sessionId,
+    mode: 'read'
+  });
+  assert.equal(readOpen.cursor, 0);
+  assert.equal(readOpen.busy, false);
+  await assert.rejects(
+    readdir(join(env.stateDir, 'leases')),
+    (error: NodeJS.ErrnoException) => error.code === 'ENOENT'
+  );
+
+  const writeOpen = await host.open('alice', {
+    workspace_id: 'ws-a',
+    native_session_id: env.sessionId,
+    mode: 'write',
+    attestation: 'operator_closed'
+  });
+  assert.equal(writeOpen.session_id, readOpen.session_id);
+  assert.equal(writeOpen.cursor, 0);
+
+  const leaseFiles = await readdir(join(env.stateDir, 'leases'));
+  assert.equal(leaseFiles.length, 1);
+  const lease = JSON.parse(
+    await readFile(join(env.stateDir, 'leases', leaseFiles[0] as string), 'utf8')
+  ) as { session_id: string; attestation: string };
+  assert.equal(lease.session_id, readOpen.session_id);
+  assert.equal(lease.attestation, 'operator_closed');
+});
+
+test(
+  'full history projects events, omits private markers, and serves digest details',
+  { skip: needsPi },
+  async (t) => {
+    const env = await createTestEnvironment();
+    const factory = new FakeRuntimeFactory({ sessionId: env.sessionId });
+    const host = hostFor(env, factory);
+    t.after(async () => {
+      await host.close();
+      await rm(env.root, { recursive: true, force: true });
+    });
+
+    const { sessionId, cursor } = await openSession(host, env);
+    assert.equal(cursor, 0);
+
+    const read = await host.read('alice', sessionId, 0, 128);
+    assert.equal(read.events.length, 10);
+    assert.equal(read.next_cursor, 90999);
+    assert.equal(read.latest_cursor, 90999);
+    assert.equal(read.has_more, false);
+    assert.equal(read.busy, false);
+    assert.deepEqual(read.live, []);
+    assert.deepEqual(read.gaps, ['unknown required native entry type: mystery_required']);
+
+    const serialized = JSON.stringify({ events: read.events, gaps: read.gaps, live: read.live });
+    assert.equal(serialized.includes(PRIVATE_MARKER), false);
+
+    const tool = read.events.find((entry) => entry.event.type === 'tool_call');
+    assert.ok(tool);
+    if (!tool || tool.event.type !== 'tool_call') throw new Error('missing tool event');
+    assert.equal(tool.event.name, 'read');
+    assert.equal(tool.event.status, 'completed');
+    assert.equal(tool.event.summary, 'Tool call read: completed');
+    assert.ok(tool.event.detail_ref);
+    assert.equal(Object.prototype.hasOwnProperty.call(tool, 'detail'), false);
+    assert.match(tool.event.detail_ref as string, /^sha256\/[a-f0-9]{64}$/);
+
+    const detail = await host.detail('alice', tool.event.detail_ref as string);
+    assert.equal(detail.reference, tool.event.detail_ref);
+    assert.equal(
+      createHash('sha256').update(detail.content).digest('hex'),
+      (tool.event.detail_ref as string).slice('sha256/'.length)
+    );
+    assert.equal(detail.content.includes(PRIVATE_MARKER), false);
+
+    const detailFiles = await readDetailFiles(env.stateDir);
+    assert.equal(detailFiles.length, 1);
+    assert.equal(detailFiles[0]?.includes(PRIVATE_MARKER), false);
+  }
+);
+
+test('workspace and session authorization is enforced', { skip: needsPi }, async (t) => {
+  const env = await createTestEnvironment();
+  const factory = new FakeRuntimeFactory({ sessionId: env.sessionId });
+  const host = hostFor(env, factory);
+  t.after(async () => {
+    await host.close();
+    await rm(env.root, { recursive: true, force: true });
+  });
+
+  const { sessionId } = await openSession(host, env);
+  const read = await host.read('alice', sessionId, 0, 128);
+  const tool = read.events.find((entry) => entry.event.type === 'tool_call');
+  if (!tool || tool.event.type !== 'tool_call') throw new Error('missing tool event');
+  const detailRef = tool.event.detail_ref as string;
+
+  await assert.rejects(
+    host.open('bob', { workspace_id: 'ws-a', native_session_id: env.sessionId }),
+    hostError('grant_denied')
+  );
+  await assert.rejects(host.read('bob', sessionId, 0, 64), hostError('grant_denied'));
+  await assert.rejects(host.detail('bob', detailRef), hostError('grant_denied'));
+  await assert.rejects(
+    host.open('alice', { workspace_id: 'ws-b', native_session_id: env.sessionId }),
+    hostError('grant_denied')
+  );
+  await assert.rejects(
+    host.open('alice', { workspace_id: 'missing', native_session_id: env.sessionId }),
+    hostError('not_found')
+  );
+  await assert.rejects(
+    host.open('alice', { workspace_id: 'ws-a', native_session_id: 'sess-not-present' }),
+    hostError('not_found')
+  );
+});
+
+test('busy submit rejects without prompting Pi', { skip: needsPi }, async (t) => {
+  const env = await createTestEnvironment();
+  const factory = new FakeRuntimeFactory({
+    sessionId: env.sessionId,
+    state: { is_streaming: true }
+  });
+  const host = hostFor(env, factory);
+  t.after(async () => {
+    await host.close();
+    await rm(env.root, { recursive: true, force: true });
+  });
+
+  const { sessionId } = await openSession(host, env, 'alice', 'write');
+  await assert.rejects(
+    host.submit('alice', sessionId, 'req-busy', 'are you there?', undefined),
+    hostError('busy')
+  );
+  assert.equal(factory.promptCount, 0);
+});
+
+test(
+  'submit is idempotent per request fingerprint and executes distinct requests',
+  { skip: needsPi },
+  async (t) => {
+    const env = await createTestEnvironment();
+    let turn = 0;
+    const factory = new FakeRuntimeFactory({
+      sessionId: env.sessionId,
+      entries: writableSyntheticEntries(),
+      onPrompt: (message, runtime) => {
+        turn += 1;
+        runtime.append(...turnEntries(turn, message));
+        runtime.settle({ type: 'agent_settled', aborted: false });
+      }
+    });
+    const host = hostFor(env, factory);
+    t.after(async () => {
+      await host.close();
+      await rm(env.root, { recursive: true, force: true });
+    });
+
+    const { sessionId } = await openSession(host, env, 'alice', 'write');
+
+    const first = await host.submit('alice', sessionId, 'req-1', 'same text', undefined);
+    assert.equal(first.state, 'completed');
+    assert.equal(first.outcome, 'completed');
+    assert.equal(first.events.length, 3);
+    assert.equal(factory.promptCount, 1);
+
+    const runtime = factory.lastRuntime;
+    assert.ok(runtime);
+    runtime?.emit({
+      type: 'message_update',
+      assistantMessageEvent: { type: 'text_delta', delta: 'public live delta' }
+    });
+    const liveRead = await host.read('alice', sessionId, 0, 128);
+    assert.ok(liveRead.live.some((event) => event.text === 'public live delta'));
+    assert.equal(JSON.stringify(liveRead.live).includes(PRIVATE_MARKER), false);
+    assert.equal(JSON.stringify(liveRead.events).includes(PRIVATE_MARKER), false);
+
+    const replay = await host.submit('alice', sessionId, 'req-1', 'same text', undefined);
+    assert.equal(replay.state, 'completed');
+    assert.equal(replay.attempt_id, first.attempt_id);
+    assert.deepEqual(replay.events, []);
+    assert.equal(factory.promptCount, 1);
+
+    await assert.rejects(
+      host.submit('alice', sessionId, 'req-1', 'different text', undefined),
+      hostError('conflict')
+    );
+    assert.equal(factory.promptCount, 1);
+
+    const secondText = await host.submit('alice', sessionId, 'req-2', 'same text', undefined);
+    assert.equal(secondText.state, 'completed');
+    assert.equal(secondText.outcome, 'completed');
+    assert.equal(factory.promptCount, 2);
+  }
+);
+
+test('cancel records aborted settlement evidence', { skip: needsPi }, async (t) => {
+  const env = await createTestEnvironment();
+  const factory = new FakeRuntimeFactory({
+    sessionId: env.sessionId,
+    entries: writableSyntheticEntries(),
+    abortBehavior: 'abort_evidence',
+    onPrompt: (message, runtime) => {
+      runtime.append({
+        type: 'message',
+        id: 'cancel-user-1',
+        message: { role: 'user', content: message }
+      });
+    }
+  });
+  const host = hostFor(env, factory);
+  t.after(async () => {
+    await host.close();
+    await rm(env.root, { recursive: true, force: true });
+  });
+
+  const { sessionId } = await openSession(host, env, 'alice', 'write');
+  const pending = host.submit('alice', sessionId, 'req-cancel', 'please stop', undefined);
+  await waitForPrompt(() => factory.lastRuntime);
+  const attemptId = await waitForAttempt(host, 'alice', sessionId, 'req-cancel');
+
+  const cancelled = await host.cancel('alice', sessionId, attemptId, 'req-cancel');
+  assert.equal(cancelled.cancelled, true);
+  assert.equal(cancelled.evidence.agent_settled_aborted, true);
+  assert.equal(cancelled.evidence.attempt_id, attemptId);
+
+  const result = await pending;
+  assert.equal(result.state, 'cancelled');
+  assert.equal(result.outcome, 'cancelled');
+  assert.equal(factory.promptCount, 1);
+  assert.equal(factory.abortCount, 1);
+});
+
+test(
+  'cancel without aborted evidence leaves the request outcome_unknown',
+  { skip: needsPi },
+  async (t) => {
+    const env = await createTestEnvironment();
+    const factory = new FakeRuntimeFactory({
+      sessionId: env.sessionId,
+      entries: writableSyntheticEntries(),
+      abortBehavior: 'settled_without_abort',
+      onPrompt: (message, runtime) => {
+        runtime.append({
+          type: 'message',
+          id: 'cancel-user-2',
+          message: { role: 'user', content: message }
+        });
+      }
+    });
+    const host = hostFor(env, factory);
+    t.after(async () => {
+      await host.close();
+      await rm(env.root, { recursive: true, force: true });
+    });
+
+    const { sessionId } = await openSession(host, env, 'alice', 'write');
+    const pending = host.submit('alice', sessionId, 'req-unknown', 'please stop', undefined);
+    await waitForPrompt(() => factory.lastRuntime);
+    const attemptId = await waitForAttempt(host, 'alice', sessionId, 'req-unknown');
+
+    await assert.rejects(
+      host.cancel('alice', sessionId, attemptId, 'req-unknown'),
+      hostError('outcome_unknown')
+    );
+    const result = await pending;
+    assert.equal(result.outcome, 'outcome_unknown');
+
+    const record = await host.lookup('alice', sessionId, 'req-unknown');
+    assert.equal((record as RequestRecord).state, 'outcome_unknown');
+    assert.equal(factory.promptCount, 1);
+    assert.equal(factory.abortCount, 1);
+  }
+);
+
+
+test('concurrent submits share one runtime and reject a second attempt as busy', { skip: needsPi }, async (t) => {
+  const env = await createTestEnvironment();
+  const factory = new FakeRuntimeFactory({
+    sessionId: env.sessionId,
+    entries: writableSyntheticEntries(),
+    onPrompt: (message, runtime) => {
+      runtime.append({
+        type: 'message',
+        id: 'concurrent-user',
+        message: { role: 'user', content: message }
+      });
+    }
+  });
+  const host = hostFor(env, factory);
+  t.after(async () => {
+    await host.close();
+    await rm(env.root, { recursive: true, force: true });
+  });
+
+  const { sessionId } = await openSession(host, env, 'alice', 'write');
+  const first = host.submit('alice', sessionId, 'concurrent-1', 'first prompt', undefined);
+  await waitForPrompt(() => factory.lastRuntime);
+
+  const replay = await host.submit('alice', sessionId, 'concurrent-1', 'first prompt', undefined);
+  assert.equal(replay.state, 'running');
+  assert.equal(replay.events.length, 0);
+  assert.equal(factory.promptCount, 1);
+
+  await assert.rejects(
+    host.submit('alice', sessionId, 'concurrent-2', 'second prompt', undefined),
+    hostError('busy')
+  );
+  assert.equal(factory.calls.length, 1);
+
+  factory.lastRuntime?.settle({ type: 'agent_settled', aborted: false });
+  const result = await first;
+  assert.equal(result.state, 'outcome_unknown');
+});
+
+test('a post-settlement read failure is recorded as outcome_unknown', { skip: needsPi }, async (t) => {
+  const env = await createTestEnvironment();
+  const factory = new FakeRuntimeFactory({
+    sessionId: env.sessionId,
+    entries: writableSyntheticEntries(),
+    entriesThrowsAfter: 1,
+    onPrompt: (message, runtime) => {
+      runtime.append(...turnEntries(1, message));
+      runtime.settle({ type: 'agent_settled', aborted: false });
+    }
+  });
+  const host = hostFor(env, factory);
+  t.after(async () => {
+    await host.close();
+    await rm(env.root, { recursive: true, force: true });
+  });
+
+  const { sessionId } = await openSession(host, env, 'alice', 'write');
+  await assert.rejects(
+    host.submit('alice', sessionId, 'entries-fail', 'hello', undefined),
+    hostError('outcome_unknown')
+  );
+  const record = await host.lookup('alice', sessionId, 'entries-fail');
+  assert.equal((record as RequestRecord).state, 'outcome_unknown');
+});
+
+test('external write adoption only accepts operator_closed', { skip: needsPi }, async (t) => {
+  const env = await createTestEnvironment();
+  const factory = new FakeRuntimeFactory({ sessionId: env.sessionId });
+  const host = hostFor(env, factory);
+  t.after(async () => {
+    await host.close();
+    await rm(env.root, { recursive: true, force: true });
+  });
+
+  await assert.rejects(
+    host.open('alice', {
+      workspace_id: 'ws-a',
+      native_session_id: env.sessionId,
+      mode: 'write',
+      attestation: 'adapter_created' as LeaseAttestation
+    }),
+    hostError('session_not_exclusive')
+  );
+  const { sessionId } = await openSession(host, env, 'alice', 'write');
+  await assert.rejects(
+    host.submit('alice', sessionId, 'bad-attestation', 'hello', undefined, 'adapter_created' as LeaseAttestation),
+    hostError('session_not_exclusive')
+  );
+  assert.equal(factory.promptCount, 0);
+});
+
+test('close releases a lease acquired by a write open', { skip: needsPi }, async (t) => {
+  const env = await createTestEnvironment();
+  const factory = new FakeRuntimeFactory({ sessionId: env.sessionId });
+  const host = hostFor(env, factory);
+  t.after(async () => {
+    await rm(env.root, { recursive: true, force: true });
+  });
+
+  await openSession(host, env, 'alice', 'write');
+  await host.close();
+
+  const reopened = new PiHostService(host.config);
+  t.after(async () => {
+    await reopened.close();
+  });
+  const result = await reopened.open('alice', {
+    workspace_id: 'ws-a',
+    native_session_id: env.sessionId,
+    mode: 'write',
+    attestation: 'operator_closed'
+  });
+  assert.equal(result.native_session_id, env.sessionId);
+});
+
+test('create is idempotent and denies peers without a create grant', { skip: needsPi }, async (t) => {
+  const env = await createTestEnvironment();
+  const factory = new FakeRuntimeFactory();
+  const host = hostFor(env, factory);
+  t.after(async () => {
+    await host.close();
+    await rm(env.root, { recursive: true, force: true });
+  });
+
+  const first = await host.create('alice', { workspace_id: 'ws-a', request_id: 'create-1' });
+  assert.equal(first.cursor, 0);
+  assert.equal(first.workspace_id, 'ws-a');
+  assert.ok(isSafeId(first.native_session_id));
+  assert.match(first.native_session_id, /^rovewire-[a-f0-9]{24}$/);
+
+  const second = await host.create('alice', { workspace_id: 'ws-a', request_id: 'create-1' });
+  assert.deepEqual(second, first);
+  assert.equal(factory.calls.length, 1);
+
+  await assert.rejects(
+    host.create('bob', { workspace_id: 'ws-a', request_id: 'create-2' }),
+    hostError('grant_denied')
+  );
+  assert.equal(factory.calls.length, 1);
+
+  await assert.rejects(
+    host.create('alice', {
+      workspace_id: 'ws-a',
+      request_id: 'create-1',
+      profile_json: JSON.stringify({
+        schema: 'rovewire.agent-profile.v1',
+        workspace_id: 'ws-a',
+        thinking: 'low'
+      })
+    }),
+    hostError('conflict')
+  );
+});
+
+test('revocation removes catalog, history, detail, and submit without executing', { skip: needsPi }, async (t) => {
+  const env = await createTestEnvironment();
+  const factory = new FakeRuntimeFactory({
+    sessionId: env.sessionId,
+    entries: writableSyntheticEntries(),
+    onPrompt: (message, runtime) => {
+      runtime.append(...turnEntries(1, message));
+      runtime.settle({ type: 'agent_settled', aborted: false });
+    }
+  });
+  const host = hostFor(env, factory);
+  t.after(async () => {
+    await host.close();
+    await rm(env.root, { recursive: true, force: true });
+  });
+
+  const { sessionId } = await openSession(host, env, 'alice', 'write');
+  const first = await host.submit('alice', sessionId, 'revoke-1', 'authorized', undefined);
+  assert.equal(first.state, 'completed');
+  const read = await host.read('alice', sessionId, 0, 128);
+  const tool = read.events.find((entry) => entry.event.type === 'tool_call');
+  if (!tool || tool.event.type !== 'tool_call') throw new Error('missing tool event');
+  const reference = tool.event.detail_ref as string;
+
+  const workspace = host.config.workspaces[0];
+  assert.ok(workspace);
+  workspace.read_peers = [];
+  workspace.create_peers = [];
+
+  assert.deepEqual((await host.catalog('alice')).workspaces, []);
+  await assert.rejects(
+    host.open('alice', { workspace_id: 'ws-a', native_session_id: env.sessionId }),
+    hostError('grant_denied')
+  );
+  await assert.rejects(host.read('alice', sessionId, 0, 64), hostError('grant_denied'));
+  await assert.rejects(host.detail('alice', reference), hostError('grant_denied'));
+  await assert.rejects(
+    host.submit('alice', sessionId, 'revoke-2', 'must not execute', undefined),
+    hostError('grant_denied')
+  );
+  await assert.rejects(
+    host.create('alice', { workspace_id: 'ws-a', request_id: 'revoke-create' }),
+    hostError('grant_denied')
+  );
+  assert.equal(factory.promptCount, 1);
+});
+
+test('live deltas are delivered once and never enter durable history', { skip: needsPi }, async (t) => {
+  const env = await createTestEnvironment();
+  const factory = new FakeRuntimeFactory({
+    sessionId: env.sessionId,
+    entries: writableSyntheticEntries(),
+    onPrompt: (message, runtime) => {
+      runtime.emit({
+        type: 'message_update',
+        assistantMessageEvent: { type: 'text_delta', delta: 'LIVE_DELTA_ONLY' }
+      });
+      runtime.append(...turnEntries(1, message));
+      runtime.settle({ type: 'agent_settled', aborted: false });
+    }
+  });
+  const host = hostFor(env, factory);
+  t.after(async () => {
+    await host.close();
+    await rm(env.root, { recursive: true, force: true });
+  });
+
+  const { sessionId } = await openSession(host, env, 'alice', 'write');
+  await host.submit('alice', sessionId, 'live-1', 'stream only', undefined);
+
+  const first = await host.read('alice', sessionId, 0, 128);
+  assert.equal(first.live.filter((event) => event.text === 'LIVE_DELTA_ONLY').length, 1);
+  assert.equal(JSON.stringify(first.events).includes('LIVE_DELTA_ONLY'), false);
+
+  const second = await host.read('alice', sessionId, first.next_cursor, 128);
+  assert.deepEqual(second.live, []);
+  assert.deepEqual(second.events, []);
+});
+
+test('unknown required native entries surface as adaptation gaps', { skip: needsPi }, async (t) => {
+  const env = await createTestEnvironment();
+  const factory = new FakeRuntimeFactory({ sessionId: env.sessionId });
+  const host = hostFor(env, factory);
+  t.after(async () => {
+    await host.close();
+    await rm(env.root, { recursive: true, force: true });
+  });
+
+  const { sessionId } = await openSession(host, env);
+  const read = await host.read('alice', sessionId, 0, 128);
+  assert.deepEqual(read.gaps, ['unknown required native entry type: mystery_required']);
+  assert.equal(
+    read.events.some((entry) => entry.event.type === 'adaptation_gap'),
+    true
+  );
+});
+
+test('read paginates full history with stable cursors', { skip: needsPi }, async (t) => {
+  const env = await createTestEnvironment();
+  const factory = new FakeRuntimeFactory({ sessionId: env.sessionId });
+  const host = hostFor(env, factory);
+  t.after(async () => {
+    await host.close();
+    await rm(env.root, { recursive: true, force: true });
+  });
+
+  const { sessionId } = await openSession(host, env);
+  const full = await host.read('alice', sessionId, 0, 128);
+  const expected = full.events.map((entry) => entry.native_position);
+  assert.equal(expected.length, 10);
+
+  const first = await host.read('alice', sessionId, 0, 3);
+  assert.deepEqual(
+    first.events.map((entry) => entry.native_position),
+    expected.slice(0, 3)
+  );
+  assert.equal(first.next_cursor, expected[2]);
+  assert.equal(first.latest_cursor, expected.at(-1));
+  assert.equal(first.has_more, true);
+
+  const positions: number[] = [...first.events.map((entry) => entry.native_position)];
+  let cursor = first.next_cursor;
+  for (let page = 0; page < 10; page += 1) {
+    const next = await host.read('alice', sessionId, cursor, 3);
+    positions.push(...next.events.map((entry) => entry.native_position));
+    cursor = next.next_cursor;
+    if (!next.has_more) break;
+  }
+  assert.deepEqual(positions, expected);
+  assert.equal(cursor, expected.at(-1));
+});
