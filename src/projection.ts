@@ -177,13 +177,13 @@ export function projectSession(
   let stepOpen = false;
   let stepHasAssistant = false;
   let stepSucceeded = false;
-  let lastStepPosition = 0;
+  let stepMaxPosition = 0;
   let fatal = false;
   const emittedToolCalls = new Set<string>();
 
   const closeStep = () => {
     if (stepId && stepOpen && stepSucceeded) {
-      push(lastStepPosition + 9999, `${stepId}:completed`, {
+      push(stepMaxPosition + 1, `${stepId}:completed`, {
         type: 'step_state',
         step_id: stepId,
         state: 'completed'
@@ -192,6 +192,7 @@ export function projectSession(
     stepOpen = false;
     stepHasAssistant = false;
     stepSucceeded = false;
+    stepMaxPosition = 0;
   };
 
   for (let index = 0; index < entries.length && !fatal; index += 1) {
@@ -204,7 +205,7 @@ export function projectSession(
       if (stepOpen) closeStep();
       stepId = `pi-step-${safeLabel(entry.id)}`;
       stepOpen = true;
-      lastStepPosition = position;
+      stepMaxPosition = position + 2;
       if (opts.includeUserInput) {
         const text = messageText(message);
         if (text) {
@@ -226,6 +227,7 @@ export function projectSession(
     }
 
     if (entry.type !== 'message') {
+      const beforeEvents = events.length;
       if (projectNonMessage(entry, position, push, gaps)) {
         fatal = true;
         push(position + 999, `${entry.id}:gap`, {
@@ -233,17 +235,23 @@ export function projectSession(
           reason: gaps.at(-1) ?? 'unknown required native entry'
         });
       }
+      if (events.length > beforeEvents && stepOpen) {
+        stepMaxPosition = Math.max(stepMaxPosition, position + 999);
+      }
       continue;
     }
 
     if (!message) continue;
+
+    if (message.role === 'assistant' || message.role === 'toolResult') {
+      if (stepOpen) stepMaxPosition = Math.max(stepMaxPosition, position + 999);
+    }
 
     if (SKIPPED_MESSAGE_ROLES.has(message.role)) {
       continue;
     }
 
     if (message.role === 'assistant') {
-      lastStepPosition = position;
       stepHasAssistant = true;
       const text = messageText(message);
       if (text) {
@@ -398,6 +406,10 @@ export function inferSettled(
   }
   if (!last || last.role !== 'assistant') return false;
   if (!['stop', 'length', 'error', 'aborted'].includes(last.stopReason ?? '')) return false;
+  // Aborted/errored runs are terminal even when Pi did not append a result for
+  // an in-flight tool. Treating them as unsettled would hide the cancelled tool
+  // event from history while submit still reports it.
+  if (last.stopReason === 'error' || last.stopReason === 'aborted') return true;
   for (const id of callIds) {
     if (!resultIds.has(id)) return false;
   }

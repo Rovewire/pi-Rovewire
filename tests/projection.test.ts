@@ -501,6 +501,28 @@ test('projects an unresolved tool only after terminal evidence', () => {
   assert.equal(onlyToolEvent(settled.events).event.status, 'failed');
 });
 
+test('places step completion after published host events', () => {
+  const entries = [
+    userEntry('u1', 'go'),
+    assistantEntry('a1', 'done', 'stop'),
+    nonMessageEntry('compaction', 'c1', { tokensBefore: 10, summary: 'compacted' })
+  ];
+  const running = projectSession(entries, { settled: false });
+  const lastRunning = running.events.at(-1);
+  assert.ok(lastRunning);
+  assert.equal(
+    eventsOfType(running.events, 'step_state').some((event) => event.event.state === 'completed'),
+    false
+  );
+
+  const settled = projectSession(entries, { settled: true });
+  const completed = eventsOfType(settled.events, 'step_state').find(
+    (event) => event.event.state === 'completed'
+  );
+  assert.ok(completed);
+  assert.ok(completed.native_position > lastRunning.native_position);
+});
+
 test('infers settlement only from terminal assistant evidence with all tool results', () => {
   assert.equal(inferSettled([userEntry('u1', 'go')]), false);
   assert.equal(inferSettled([userEntry('u1', 'go'), assistantEntry('a1', 'done')]), true);
