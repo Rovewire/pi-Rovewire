@@ -556,10 +556,17 @@ test(
       hostError('grant_denied')
     );
 
+    // Bob now has the execution grant but never opened the session for write.
+    workspace.create_peers = ['alice', 'bob'];
+    await assert.rejects(
+      host.submit('bob', readOpen.session_id, 'bob-write-2', 'must not execute', undefined),
+      hostError('session_not_exclusive')
+    );
+
     const writeOpen = await openSession(host, env, 'alice', 'write');
     await assert.rejects(
-      host.submit('bob', writeOpen.sessionId, 'bob-write-2', 'must not execute', undefined),
-      hostError('grant_denied')
+      host.submit('bob', writeOpen.sessionId, 'bob-write-3', 'must not execute', undefined),
+      hostError('session_not_exclusive')
     );
     assert.equal(factory.promptCount, 0);
   }
@@ -655,6 +662,30 @@ test('concurrent create rejects a different fingerprint for the same request', {
   assert.ok(rejected.reason instanceof HostError);
   assert.equal(rejected.reason.code, 'conflict');
   assert.equal(factory.calls.length, 1);
+});
+
+test('two adapter instances cannot create the same deterministic session', { skip: needsPi }, async (t) => {
+  const env = await createTestEnvironment();
+  const factoryA = new FakeRuntimeFactory();
+  const factoryB = new FakeRuntimeFactory();
+  const hostA = hostFor(env, factoryA);
+  const hostB = new PiHostService({ ...hostA.config, runtimeFactory: factoryB.factory });
+  t.after(async () => {
+    await hostA.close();
+    await hostB.close();
+    await rm(env.root, { recursive: true, force: true });
+  });
+
+  const results = await Promise.allSettled([
+    hostA.create('alice', { workspace_id: 'ws-a', request_id: 'shared-create' }),
+    hostB.create('alice', { workspace_id: 'ws-a', request_id: 'shared-create' })
+  ]);
+  assert.equal(results.filter((item) => item.status === 'fulfilled').length, 1);
+  const rejected = results.find((item) => item.status === 'rejected');
+  assert.ok(rejected && rejected.status === 'rejected');
+  assert.ok(rejected.reason instanceof HostError);
+  assert.equal(rejected.reason.code, 'busy');
+  assert.equal(factoryA.calls.length + factoryB.calls.length, 1);
 });
 
 test('revocation removes catalog, history, detail, and submit without executing', { skip: needsPi }, async (t) => {

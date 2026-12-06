@@ -46,6 +46,7 @@ export class PiRpcProcess extends EventEmitter {
     timer: NodeJS.Timeout;
   }> = [];
   private settledCount = 0;
+  lastSettledRecord: PiRpcRecord | undefined;
   private exited = false;
   private resolveExit!: (value: { code: number | null; signal: NodeJS.Signals | null }) => void;
   private readonly exitPromise: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
@@ -63,13 +64,15 @@ export class PiRpcProcess extends EventEmitter {
       );
     }
     const childEnv: NodeJS.ProcessEnv = {};
+    const isReserved = (key: string) =>
+      (process.platform === 'win32' ? key.toUpperCase() : key).startsWith('PI_ROVEWIRE_');
     for (const [key, value] of Object.entries(process.env)) {
       // The adapter token must not be readable by tools running in the child.
-      if (key.startsWith('PI_ROVEWIRE_')) continue;
+      if (isReserved(key)) continue;
       childEnv[key] = value;
     }
     for (const [key, value] of Object.entries(options.env ?? {})) {
-      if (key.startsWith('PI_ROVEWIRE_')) continue;
+      if (isReserved(key)) continue;
       childEnv[key] = value;
     }
     if (options.offline !== false) childEnv.PI_OFFLINE = '1';
@@ -124,6 +127,10 @@ export class PiRpcProcess extends EventEmitter {
 
   stderr(): string {
     return this.stderrBuffer;
+  }
+
+  get settledCountValue(): number {
+    return this.settledCount;
   }
 
   exit(): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
@@ -210,14 +217,23 @@ export class PiRpcProcess extends EventEmitter {
     await this.command({ type: 'set_session_name', name }, timeoutMs);
   }
 
-  waitForSettled(timeoutMs = 30000): Promise<PiRpcRecord> {
+  waitForSettled(timeoutMs = 30000, afterCount?: number): Promise<PiRpcRecord> {
     return new Promise((resolve, reject) => {
+      if (afterCount !== undefined && this.settledCount > afterCount && this.lastSettledRecord) {
+        resolve(this.lastSettledRecord);
+        return;
+      }
       const timer = setTimeout(() => {
         const index = this.settledWaiters.findIndex((waiter) => waiter.timer === timer);
         if (index >= 0) this.settledWaiters.splice(index, 1);
         reject(new HostError('execution_failed', 'timed out waiting for agent_settled'));
       }, timeoutMs);
-      this.settledWaiters.push({ after: this.settledCount, resolve, reject, timer });
+      this.settledWaiters.push({
+        after: afterCount ?? this.settledCount,
+        resolve,
+        reject,
+        timer
+      });
     });
   }
 
@@ -321,6 +337,7 @@ export class PiRpcProcess extends EventEmitter {
       }
     }
     if (record.type === 'agent_settled') {
+      this.lastSettledRecord = record;
       this.settledCount += 1;
       const ready = this.settledWaiters.filter((waiter) => waiter.after < this.settledCount);
       for (const waiter of ready) {

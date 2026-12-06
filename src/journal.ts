@@ -68,7 +68,18 @@ export class RequestJournal {
     // duplicates lose the race and observe the winner's record instead of
     // executing the prompt twice.
     if (await createJsonExclusive(path, record)) return { record, created: true };
-    const existing = await readJsonSettled<RequestRecord>(path);
+    let existing: RequestRecord | undefined;
+    try {
+      existing = await readJsonSettled<RequestRecord>(path);
+    } catch (error) {
+      if (error instanceof SyntaxError) {
+        throw new HostError(
+          'outcome_unknown',
+          'request record was left incomplete by an interrupted writer; refusing to execute'
+        );
+      }
+      throw error;
+    }
     if (!existing) {
       throw new HostError('execution_failed', 'request record vanished during exclusive create');
     }

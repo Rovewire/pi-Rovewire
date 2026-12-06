@@ -7,9 +7,11 @@ export interface PiRuntime {
   entries(since?: string): Promise<{ entries: PiSessionEntry[]; leafId: string | null }>;
   prompt(message: string): Promise<{ disposition: string }>;
   abort(): Promise<void>;
-  waitForSettled(timeoutMs?: number): Promise<PiRpcRecord>;
+  waitForSettled(timeoutMs?: number, afterCount?: number): Promise<PiRpcRecord>;
+  settlementCount(): number;
   onEvent(listener: (record: PiRpcRecord) => void): () => void;
   onExit(listener: () => void): () => void;
+  lastSettled(): PiRpcRecord | undefined;
   close(): Promise<void>;
   nativeSessionId(): Promise<string>;
 }
@@ -74,8 +76,12 @@ export class RpcPiRuntime implements PiRuntime {
     return this.process.abort();
   }
 
-  waitForSettled(timeoutMs = 30000): Promise<PiRpcRecord> {
-    return this.process.waitForSettled(timeoutMs);
+  waitForSettled(timeoutMs = 30000, afterCount?: number): Promise<PiRpcRecord> {
+    return this.process.waitForSettled(timeoutMs, afterCount);
+  }
+
+  settlementCount(): number {
+    return this.process.settledCountValue;
   }
 
   onEvent(listener: (record: PiRpcRecord) => void): () => void {
@@ -83,11 +89,17 @@ export class RpcPiRuntime implements PiRuntime {
   }
 
   onExit(listener: () => void): () => void {
-    const handler = () => listener();
-    this.process.on('exit', handler);
+    let active = true;
+    void this.process.exit().then(() => {
+      if (active) listener();
+    });
     return () => {
-      this.process.off('exit', handler);
+      active = false;
     };
+  }
+
+  lastSettled(): PiRpcRecord | undefined {
+    return this.process.lastSettledRecord;
   }
 
   async close(): Promise<void> {

@@ -146,6 +146,7 @@ export class PiHostService {
   private readonly outbox: Outbox;
   private readonly factory: RuntimeFactory;
   private readonly activeAttempts = new Map<string, string>();
+  private readonly attemptSettleBaselines = new Map<string, number>();
   private readonly inflightSubmits = new Set<Promise<unknown>>();
   private readonly runtimeOpens = new Map<string, Promise<PiRuntime>>();
   private readonly runtimeProfiles = new Map<string, string>();
@@ -261,6 +262,9 @@ export class PiHostService {
       await this.saveBinding(binding);
     }
     if (mode === 'write') {
+      if (this.activeAttempts.has(sessionId)) {
+        throw new HostError('busy', 'a submit is already active for this session');
+      }
       const requested = request.attestation;
       if (requested !== undefined && requested !== 'operator_closed') {
         throw new HostError(
@@ -379,47 +383,70 @@ export class PiHostService {
         'a Pi session with this deterministic ID already exists without a binding; adopt it explicitly'
       );
     }
-    const opened = await this.openRuntime({
-      workspace: workspace.path,
-      nativeSessionId: nativeId,
-      profile: profile.profile
-    });
-    const runtime = opened.runtime;
+    // Take the session lease before spawning Pi or writing a binding. A second
+    // adapter on the same state directory then fails busy without creating a
+    // second child or overwriting the winner's binding.
+    await this.lease.acquire(sessionId, this.owner, 'adapter_created', this.config.leaseTtlMs);
+    this.leasedSessions.add(sessionId);
     try {
-      const state = await runtime.state();
-      if (state.session_id !== nativeId) {
-        throw new HostError('conflict', 'Pi created a different session ID');
+      const concurrent = await this.loadBinding(sessionId);
+      if (concurrent) {
+        if (concurrent.create_fingerprint && concurrent.create_fingerprint !== createFingerprint) {
+          throw new HostError('conflict', 'create request ID was reused with a different fingerprint');
+        }
+        await this.releaseLease(sessionId);
+        return {
+          session_id: sessionId,
+          workspace_id: workspace.id,
+          native_session_id: nativeId,
+          created_at: concurrent.created_at,
+          busy: false,
+          cursor: 0
+        };
       }
-      const sessionFile = state.session_file;
-      if (!sessionFile) throw new HostError('execution_failed', 'Pi did not report a session file');
-      const binding: Binding = {
-        session_id: sessionId,
-        workspace_id: workspace.id,
-        workspace_path: workspace.path,
-        native_session_id: nativeId,
-        session_file: sessionFile,
-        attestation: 'adapter_created',
-        write_peer: peer,
-        profile: profile.profile,
-        profile_digest: profile.digest,
-        create_fingerprint: createFingerprint,
-        created_at: this.now().toISOString()
-      };
-      await this.saveBinding(binding);
-      await this.lease.acquire(sessionId, this.owner, 'adapter_created', this.config.leaseTtlMs);
-      this.leasedSessions.add(sessionId);
-      this.registerRuntime(sessionId, runtime, profile.digest);
-      return {
-        session_id: sessionId,
-        workspace_id: workspace.id,
-        native_session_id: nativeId,
-        created_at: binding.created_at,
-        busy: false,
-        cursor: 0
-      };
+      const opened = await this.openRuntime({
+        workspace: workspace.path,
+        nativeSessionId: nativeId,
+        profile: profile.profile
+      });
+      const runtime = opened.runtime;
+      try {
+        const state = await runtime.state();
+        if (state.session_id !== nativeId) {
+          throw new HostError('conflict', 'Pi created a different session ID');
+        }
+        const sessionFile = state.session_file;
+        if (!sessionFile) throw new HostError('execution_failed', 'Pi did not report a session file');
+        const binding: Binding = {
+          session_id: sessionId,
+          workspace_id: workspace.id,
+          workspace_path: workspace.path,
+          native_session_id: nativeId,
+          session_file: sessionFile,
+          attestation: 'adapter_created',
+          write_peer: peer,
+          profile: profile.profile,
+          profile_digest: profile.digest,
+          create_fingerprint: createFingerprint,
+          created_at: this.now().toISOString()
+        };
+        await this.saveBinding(binding);
+        this.registerRuntime(sessionId, runtime, profile.digest);
+        return {
+          session_id: sessionId,
+          workspace_id: workspace.id,
+          native_session_id: nativeId,
+          created_at: binding.created_at,
+          busy: false,
+          cursor: 0
+        };
+      } catch (error) {
+        await runtime.close();
+        this.removeRuntime(runtime);
+        throw error;
+      }
     } catch (error) {
-      await runtime.close();
-      this.removeRuntime(runtime);
+      await this.releaseLease(sessionId);
       throw error;
     }
   }
@@ -607,9 +634,19 @@ export class PiHostService {
         await this.journal.remove(peer, sessionId, requestId);
         throw new HostError('busy', 'Pi is already processing this session');
       }
+      const currentBinding = await this.loadBinding(sessionId);
+      if (currentBinding?.write_peer !== peer) {
+        await this.journal.remove(peer, sessionId, requestId);
+        throw new HostError(
+          'session_not_exclusive',
+          'write ownership changed before this attempt started'
+        );
+      }
 
       const before = await runtime.entries();
-      const settledPromise = runtime.waitForSettled(60_000);
+      const settleBaseline = runtime.settlementCount();
+      this.attemptSettleBaselines.set(sessionId, settleBaseline);
+      const settledPromise = runtime.waitForSettled(60_000, settleBaseline);
       settledPromise.catch(() => undefined);
       promptAttempted = true;
       const accepted = await runtime.prompt(prompt);
@@ -712,6 +749,7 @@ export class PiHostService {
     } finally {
       if (this.activeAttempts.get(sessionId) === attemptId) {
         this.activeAttempts.delete(sessionId);
+        this.attemptSettleBaselines.delete(sessionId);
       }
     }
   }
@@ -738,14 +776,26 @@ export class PiHostService {
     if (this.activeAttempts.get(sessionId) !== attemptId) {
       throw new HostError('conflict', 'the target attempt is no longer the active run');
     }
-    // Pi's abort is a no-op on an idle agent and emits no settlement, so an
-    // already-finished run must be rejected instead of waiting for a 30 s
-    // timeout.
+    // Capture the settlement baseline before checking state. If the run settles
+    // between the state check and waiter registration, the waiter sees the new
+    // count and resolves immediately instead of waiting out the 30 s timeout.
+    const baseline = this.attemptSettleBaselines.get(sessionId) ?? 0;
     const state = await runtime.state();
     if (!state.is_streaming) {
+      const last = runtime.lastSettled();
+      if (last?.aborted === true) {
+        const updated = await this.updateJournal(record, { state: 'cancelled' });
+        if (updated.state !== 'cancelled') {
+          throw new HostError('conflict', 'the request had already settled with a different outcome');
+        }
+        return {
+          cancelled: true,
+          evidence: { agent_settled_aborted: true, attempt_id: attemptId }
+        };
+      }
       throw new HostError('conflict', 'the target run is no longer streaming');
     }
-    const settledPromise = runtime.waitForSettled(30_000);
+    const settledPromise = runtime.waitForSettled(30_000, baseline);
     settledPromise.catch(() => undefined);
     try {
       await runtime.abort();
@@ -778,6 +828,7 @@ export class PiHostService {
     } finally {
       if (this.activeAttempts.get(sessionId) === attemptId) {
         this.activeAttempts.delete(sessionId);
+        this.attemptSettleBaselines.delete(sessionId);
       }
     }
   }
@@ -818,6 +869,11 @@ export class PiHostService {
     // stored outcome_unknown state through lookup.
   }
 
+  private async releaseLease(sessionId: string): Promise<void> {
+    if (!this.leasedSessions.delete(sessionId)) return;
+    await this.lease.release(sessionId, this.owner).catch(() => undefined);
+  }
+
   async close(): Promise<void> {
     this.closing = true;
     const closeRuntimes = async () => {
@@ -831,8 +887,8 @@ export class PiHostService {
       this.runtimeProfiles.clear();
     };
     await closeRuntimes();
-    for (const sessionId of this.leasedSessions) {
-      await this.lease.release(sessionId, this.owner).catch(() => undefined);
+    for (const sessionId of [...this.leasedSessions]) {
+      await this.releaseLease(sessionId);
     }
     this.leasedSessions.clear();
     if (this.inflightSubmits.size > 0) {

@@ -39,7 +39,9 @@ export class FakeRuntime implements PiRuntime {
   private entriesCalls = 0;
   abortCalls = 0;
   closeCalls = 0;
-  lastSettled: PiRpcRecord | undefined;
+  private exited = false;
+  private settledCount = 0;
+  lastSettledRecord: PiRpcRecord | undefined;
 
   private readonly stateValue: PiSessionState;
   private readonly waiters: Array<(record: PiRpcRecord) => void> = [];
@@ -100,7 +102,10 @@ export class FakeRuntime implements PiRuntime {
     });
   }
 
-  waitForSettled(timeoutMs = 30_000): Promise<PiRpcRecord> {
+  waitForSettled(timeoutMs = 30_000, afterCount?: number): Promise<PiRpcRecord> {
+    if (afterCount !== undefined && this.settledCount > afterCount && this.lastSettledRecord) {
+      return Promise.resolve(this.lastSettledRecord);
+    }
     return new Promise((resolve, reject) => {
       const waiter = (record: PiRpcRecord) => {
         clearTimeout(timer);
@@ -115,6 +120,10 @@ export class FakeRuntime implements PiRuntime {
     });
   }
 
+  settlementCount(): number {
+    return this.settledCount;
+  }
+
   onEvent(listener: (record: PiRpcRecord) => void): () => void {
     this.listeners.add(listener);
     return () => {
@@ -123,18 +132,28 @@ export class FakeRuntime implements PiRuntime {
   }
 
   onExit(listener: () => void): () => void {
+    if (this.exited) {
+      queueMicrotask(listener);
+      return () => undefined;
+    }
     this.exitListeners.add(listener);
     return () => {
       this.exitListeners.delete(listener);
     };
   }
 
+  lastSettled(): PiRpcRecord | undefined {
+    return this.lastSettledRecord;
+  }
+
   exit(): void {
+    this.exited = true;
     for (const listener of [...this.exitListeners]) listener();
   }
 
   async close(): Promise<void> {
     this.closeCalls += 1;
+    this.exited = true;
     this.listeners.clear();
     this.exitListeners.clear();
   }
@@ -153,7 +172,8 @@ export class FakeRuntime implements PiRuntime {
   }
 
   settle(record: PiRpcRecord): void {
-    this.lastSettled = record;
+    this.lastSettledRecord = record;
+    this.settledCount += 1;
     this.stateValue.is_streaming = false;
     this.stateValue.pending_message_count = 0;
     const pending = this.waiters.splice(0);
