@@ -1,0 +1,213 @@
+# Implementation map
+
+This document describes the modules in `src/`, the data flow between them, the
+durable state the adapter owns, and the gaps that are known at `0.0.1`.
+
+The reference design is the `dsh2pi` note `docs/design/dsh2pi-pi-host-adapter.md`
+in the Rovewire design workspace. It is marked **design complete; wire/Core
+change pending review**. This package implements a local adapter around that
+proposal; it does not implement the proposed wire capability.
+
+## Module responsibilities
+
+| Module | Responsibility | Persists / talks to |
+| --- | --- | --- |
+| `src/index.ts` | Public package surface. Re-exports the service, client, server, profile validator, projection helpers, persistence primitives, Pi runtime, and protocol/types. | — |
+| `src/types.ts` | Shared domain types: Pi profile, catalog summaries, `RovewireEvent`, `ProjectedEvent`, live events, Pi session entries/state, request records. | — |
+| `src/protocol.ts` | Local request and response union for `catalog`, `open`, `create`, `read`, `submit`, `cancel`, `detail`, and `lookup`, plus the `LocalFrame` envelope. | — |
+| `src/server.ts` | Loopback TCP server. Four-byte big-endian length framing, one request per connection, 256 KiB request and 8 MiB response bounds, 15 s socket timeout, 32-connection cap, constant-time 64-hex token check, dispatch into `PiHostService`. | TCP `127.0.0.1` by default |
+| `src/client.ts` | Loopback client matching the server framing; 90 s default timeout; maps error frames to `HostError`. | TCP |
+| `src/host.ts` | Core orchestration. Implements all host operations, workspace/peer authorization, session bindings, runtime lifecycle, live buffers, detail storage, and outcome mapping. | `stateDir` plus Pi runtime |
+| `src/lease.ts` | Advisory per-session exclusive lease. Published atomically through an exclusive hard link or exclusive create; records owner, PID, attestation, and timestamps. Allows takeover only when the owner matches or the recorded PID is gone; a stale heartbeat with a live PID stays busy. | `stateDir/leases/<sha256(session_id)>.json` |
+| `src/journal.ts` | Durable request journal keyed by requester, session, and request ID. Creates the record with an exclusive `wx` open, so concurrent duplicates observe the winner instead of executing twice. Stores a canonical fingerprint and rejects the same request ID with a different fingerprint. | `stateDir/requests/.../<sha256(request_id)>.json` |
+| `src/outbox.ts` | Per-attempt outbox primitive. Reserves an attempt, stages one pending event, acknowledges it by matching ingress ID, and stores a terminal outcome. Ingress IDs are `<attempt_id>/<position>`. | `stateDir/outbox/<attempt_id>.json` |
+| `src/projection.ts` | Converts Pi session entries into `ProjectedEvent`s and Pi RPC records into ephemeral `LiveEvent`s. Pairs tool calls and results by ID, bounds text, SHA-256-addresses tool details, reports adaptation gaps, and maps terminal evidence. | Reads in-memory entries only |
+| `src/profile.ts` | Validates `rovewire.agent-profile.v1`: workspace match, model shape, thinking level allowlist, tool list, MCP disabled, approval `never`, streaming `final_only`, and extensions disabled by default. Returns a canonical digest. | — |
+| `src/pi/rpc.ts` | Spawns `pi --mode rpc`, parses LF-delimited JSON, correlates command responses by ID, exposes typed `get_state`, `get_entries`, `prompt`, `abort`, `switch_session`, and `set_session_name`, and waits for `agent_settled`. Applies isolation flags by default. | Pi child process |
+| `src/pi/runtime.ts` | `PiRuntime` interface and `RpcPiRuntime` implementation; `RuntimeFactory` injection point used by tests. | Pi child process |
+| `src/pi/discovery.ts` | Loads Pi's `SessionManager` from the installed package, lists/finds sessions, parses session JSONL headers and entries, normalizes paths, and sanitizes titles. | Pi package, session files |
+| `src/canonical.ts` | Canonical JSON, SHA-256 hex, bounded/one-line text, safe labels, simple ID validation. | — |
+| `src/store.ts` | Atomic write (temp file, fsync, rename), directory creation, JSON read, remove helper. | Filesystem |
+| `src/errors.ts` | `HostErrorCode` union and `HostError`, plus normalization of unknown errors to `execution_failed`. | — |
+
+## Request flow
+
+1. **catalog** filters configured workspaces by `read_peers`, calls
+   `listSessions()` for each, and adds `busy` only when this process holds a
+   runtime for that session.
+2. **open** finds the session file through `SessionManager` (with a header-scan
+   fallback), verifies the native ID and `cwd`, creates a binding if missing,
+   acquires the lease for `write` mode, and projects the full history.
+3. **create** validates the profile, derives a deterministic native ID from
+   `(peer, workspace_id, request_id)`, spawns Pi with `--session-id`, verifies
+   the returned ID and file, writes the binding with `adapter_created`
+   attestation, and acquires the lease.
+4. **read** re-reads the session file, projects all entries, filters entries
+   after the requested native position, returns a bounded page, the live buffer,
+   gaps, and `has_more`.
+5. **submit** checks request bounds, binding, workspace, profile, and an
+   existing journal record before the lease. It then acquires the lease, writes
+   the journal entry before calling Pi, single-flights runtime creation, rejects
+   while streaming or compacting, waits for `agent_settled`, diffs projected
+   events by native entry identity, stages and acknowledges each outbox entry,
+   derives the terminal outcome from the last assistant message, and updates the
+   journal. A prompt rejected before a run starts stays retryable; ambiguous
+   transport failures become `outcome_unknown`.
+6. **cancel** requires an owned lease and an open runtime, matches the journal
+   record to the attempt, sends `abort`, and only succeeds with
+   `agent_settled.aborted === true`.
+7. **detail** validates `sha256/<hex>`, loads the local detail record, checks
+   that the peer can read the owning session, and re-verifies the content digest.
+8. **lookup** checks the binding and returns the journal record, or no record.
+
+## Durable state under `stateDir`
+
+| Path | Content | Sensitivity |
+| --- | --- | --- |
+| `bindings/<safe_session_id>.json` | Workspace, native session ID, session file path, attestation, profile/create fingerprints, timestamps. | Host paths and session identity |
+| `leases/<sha256(session_id)>.json` | Owner, PID, attestation, acquired/heartbeat timestamps. | Operational metadata |
+| `requests/<sha256(peer + session_id)>/<sha256(request_id)>.json` | Full prompt, fingerprint, state, task/attempt IDs. | **Prompt text is plaintext** |
+| `outbox/<attempt_id>.json` | Attempt reservation, last acknowledged position, pending event, terminal outcome. | Event content and tool summaries |
+| `details/<sha256>.json` | Raw `{arguments, result}` tool detail. | **Raw tool arguments and results** |
+
+The adapter also launches Pi with an explicit agent directory and session
+directory. It does not write into Pi's global configuration.
+
+## Known gaps
+
+### Integration and contract
+
+- No Gateway/Core/DSH integration. The only transport is the local loopback
+  protocol in `src/protocol.ts`; there is no Hello/capability negotiation and no
+  implementation of the proposed `host_session_v1`.
+- The local protocol differs from the design proposal: `open` has no
+  `request_id`/`profile_json`, `read` uses a native position instead of a Core
+  cursor, `submit` carries `profile_json` rather than a profile digest, and
+  `lookup` needs a session ID. These are intentional local shapes, but they are
+  not the reviewed wire contract.
+- No Core-side native binding, idempotent history import, ingress deduplication,
+  or canonical cursor. History is re-projected from the session file on each
+  read; the outbox cursor is local only.
+- No conformance or compatibility tests against a Gateway or DSH.
+- `lookup` returns `null` for a missing record, matching `src/protocol.ts`.
+
+### Recovery and execution
+
+- `PiHostService.recover()` is a stub. There is no journal scan, outbox replay
+  driver, or crash reconciliation on startup. `Outbox.ensure()` and
+  `markTerminal()` exist but are not called by the service.
+- A duplicate `submit` with the same request ID returns the stored journal state
+  through `fromRecord()` with empty `events`, `cursor: 0`, and no outcome. It does
+  not replay the original response.
+- A `submit` waits at most 60 seconds for `agent_settled`; longer turns become
+  `outcome_unknown` even if Pi is still running. This timeout is hard-coded.
+- If Pi reports `disposition: "handled"`, the journal is marked `outcome_unknown`
+  because no settlement evidence exists.
+- `cancel` only works while this process still holds the runtime. After a
+  restart it returns `unsupported_capability`.
+- No retry policy exists. `outcome_unknown` is surfaced through `lookup` and is
+  never automatically resubmitted.
+
+### Lease and session ownership
+
+- The lease is advisory and scoped to one `stateDir`. It does not lock the Pi
+  session file and cannot detect an external Pi process. Pi itself has no session
+  lock, so a second Pi process can open the same file.
+- The design requires an explicit operator attestation before taking over a
+  closed session. `open` requires an explicit `operator_closed` attestation for a
+  discovered session, and `submit` only adopts from an attestation recorded by
+  that write open.
+- `SessionLease.heartbeat()` exists but is never called. `acquire()` treats a
+  lease as busy while the recorded owner PID is alive, even with a stale
+  heartbeat, so another adapter cannot take over a live session through expiry.
+- The service assumes a single adapter owns a given state directory; it does not
+  coordinate across machines or state directories.
+
+### Streaming
+
+- Only final entries are durable. Live deltas and tool progress stay in a
+  512-event in-memory buffer, have no cursor, are drained by the first `read`,
+  and are lost on restart.
+- Token-level durable streaming is rejected by profile validation
+  (`streaming` must be `final_only`).
+
+### Projection
+
+- Unknown native entry types are fail-closed: only a fixed allowlist of optional
+  types (`model_change`, `thinking_level_change`, `usage`, `label`,
+  `session_info`, `custom`, `custom_message`, `compaction`, `branch_summary`) is
+  skipped. Any other non-message type stops projection at that entry and reports
+  an `unknown required native entry type` gap. There is no capability negotiation
+  that could mark a future type optional.
+- Unknown message roles also stop projection; they are not treated as optional.
+- Only the active branch (leaf plus `parentId` chain) is projected. A malformed
+  chain with no parent links collapses to the leaf entry, so callers must supply
+  Pi entries that preserve parent links.
+- Unknown optional payloads are always skipped. Reasoning text is controlled
+  separately by `publishReasoning`; the two settings are not coupled.
+- Step IDs are derived from the user entry ID (`pi-step-<entry>`). There is no
+  reviewed canonical `step_id` rule yet.
+- System, custom, and custom-message content is never published. Reasoning is
+  off by default.
+- Tool summaries are bounded plain text; raw arguments/results exist only in the
+  local detail store. Details over 1 MiB are dropped and reported as gaps. A
+  repeated `toolCallId` produces one durable tool event.
+- `native_position` is the full-file native entry index (not the active-branch
+  index) times 10000 plus a sub-offset, so appending metadata or switching
+  branches does not move an existing entry. It is still not a Core cursor:
+  compaction rewrites can renumber entries.
+- `context_edit` entries are host-only. A null replacement omits the target from
+  model context and projection; a replacement substitutes the target's content.
+  `bashExecution`, `branchSummary`, and `compactionSummary` messages are skipped
+  without stopping history.
+- Fatal adaptation gaps (unknown required entry type or unknown message role)
+  stop projection and emit one durable `adaptation_gap` event at a stable
+  position. Lossy gaps (truncated text, oversized detail) keep the turn
+  publishable and do not change the attempt outcome.
+
+### Profile and model handling
+
+- Model IDs are passed to Pi without checking the installed model catalog, even
+  though the design expects unsupported models to be rejected before execution.
+- Any unknown top-level profile field is rejected as an "unknown required"
+  field; there is no way to declare an ignorable optional field.
+- `extensions` is rejected unless `validateProfile` is called with
+  `allowExtensions: true`, which `PiHostService` never does.
+
+### Transport and security
+
+- A frame's `peer` value is not authenticated. Any holder of the shared token can
+  claim another peer label and use that peer's workspace grants.
+- The child Pi process inherits the adapter's environment. Credentials are not
+  scrubbed, isolated, or managed by the adapter.
+- The workspace grant is not a sandbox. With `approval_policy: never`, tools run
+  unattended in the host OS.
+- The server is plain TCP with a bearer token. There is no TLS, rate limiting, or
+  per-peer token.
+- The journal stores prompts and the detail store stores raw tool data in
+  plaintext under `stateDir`.
+
+### Discovery and portability
+
+- `catalog`, `open`, and `create` require the optional peer
+  `@earendil-works/pi-coding-agent` unless `piPackageEntry` points at its
+  `dist/index.js`. Without it, discovery fails with `gateway_unavailable`.
+- `host.test.ts` skips when the Pi package cannot be resolved.
+- Only Windows has been verified against Pi 1.8.0. CI covers Node 22/24 on Linux
+  for type-check, build, and the non-real test suites.
+- `tests/real-pi.test.ts` and `tests/real-host.test.ts` resolve the installed Pi
+  package by Node resolution, then the local pnpm store. Set `PI_ROVEWIRE_CLI`
+  and `PI_ROVEWIRE_PACKAGE` on a machine with an unusual install location.
+- `package-lock.json` is resolved against `registry.npmjs.org`.
+
+### Test coverage
+
+- Covered: persistence (outbox, journal, lease), projection, profile validation,
+  host behaviour with a fake runtime, revocation, live-delta draining, the
+  loopback server/client transport, and two opt-in real Pi tests (runtime-level
+  and host-level).
+- Not covered: server restart with a live client, Gateway/DSH integration, and
+  Linux/macOS real Pi execution.
+- The real Pi tests use an isolated temp workspace, agent dir, session dir, a
+  mock OpenAI provider, `--offline`, and the isolation flags. They are skipped
+  unless `PI_ROVEWIRE_REAL=1`.
