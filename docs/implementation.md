@@ -101,8 +101,9 @@ directory. It does not write into Pi's global configuration.
 - A crashed Pi child is dropped from the runtime map through its exit hook, so
   the next `submit` spawns a fresh process and re-reads the durable session file.
 - A duplicate `submit` with the same request ID returns the stored journal state
-  through `fromRecord()` with empty `events`, `cursor: 0`, and no outcome. It does
-  not replay the original response.
+  through `fromRecord()`. A terminal record includes its outcome; an
+  `accepted`/`running` record returns no outcome. The response does not replay
+  the original events (`events: []`, `cursor: 0`).
 - A `submit` waits at most 60 seconds for `agent_settled`; longer turns become
   `outcome_unknown` even if Pi is still running. This timeout is hard-coded.
 - If Pi reports `disposition: "handled"`, the journal is marked `outcome_unknown`
@@ -118,9 +119,11 @@ directory. It does not write into Pi's global configuration.
   session file and cannot detect an external Pi process. Pi itself has no session
   lock, so a second Pi process can open the same file.
 - The design requires an explicit operator attestation before taking over a
-  closed session. `open` requires an explicit `operator_closed` attestation for a
-  discovered session. `submit` does not accept an attestation: it requires that
-  the calling peer already performed the write open and is recorded as
+  closed session. `open` requires an explicit `operator_closed` attestation the
+  first time a discovered session is opened for write and records it in the
+  binding; later write opens and post-restart submits reuse that recorded
+  attestation. `submit` does not accept an attestation: it requires that the
+  calling peer already performed the write open and is recorded as
   `write_peer`, and that the peer still holds the workspace create/execution
   grant. A read grant alone cannot write or submit.
 - `SessionLease.heartbeat()` exists but is never called. `acquire()` treats a
@@ -158,9 +161,11 @@ directory. It does not write into Pi's global configuration.
   off by default.
 - Tool summaries are bounded plain text; raw arguments/results exist only in the
   local detail store. Details over 1 MiB are dropped and reported as gaps. A
-  repeated `toolCallId` produces one durable tool event. Unresolved calls stay
-  live-only; the durable event is positioned at the result entry so it is still
-  delivered to a reader whose cursor already passed the call position.
+  repeated `toolCallId` produces one durable tool event. While a run is still
+  streaming, an unresolved call stays live-only. A terminal aborted/errored call
+  without a result is published at the call position; a call with a result is
+  published at the result entry, so a reader whose cursor passed the call still
+  receives the terminal status.
 - `native_position` is the full-file native entry index (not the active-branch
   index) times 10000 plus a sub-offset, so appending metadata or switching
   branches does not move an existing entry. It is still not a Core cursor:

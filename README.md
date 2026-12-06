@@ -20,7 +20,7 @@ loopback protocol:
 | Operation | Behaviour |
 | --- | --- |
 | `catalog` | Lists configured workspaces and Pi sessions discovered through Pi's `SessionManager`. Requires the Pi package (see Requirements). |
-| `open` | Resolves a Pi session file by native ID, verifies its `cwd` against the workspace, projects history, and (in `write` mode) acquires an exclusive session lease. A read grant can open history but cannot write; `write` mode and `submit` require the workspace create/execution grant. Writing to a discovered session requires an explicit `operator_closed` attestation; other values are rejected. Only the peer recorded by that write open may submit. |
+| `open` | Resolves a Pi session file by native ID, verifies its `cwd` against the workspace, projects history, and (in `write` mode) acquires an exclusive session lease. A read grant can open history but cannot write; `write` mode and `submit` require the workspace create/execution grant. Writing to a discovered session requires an explicit `operator_closed` attestation on the first write open; later write opens reuse the recorded binding. Only the peer recorded by that write open may submit. |
 | `create` | Spawns Pi with a deterministic session ID, verifies the created ID, writes a binding, and acquires the lease. Requires the workspace create grant. |
 | `read` | Re-projects the session file, pages by native entry position, and drains the in-memory live buffer exactly once. Reports `adaptation_complete: false` after a fatal native gap. |
 | `submit` | Checks the journal before the lease so a lost receipt returns the original state. Requires an existing write open by the same peer and the create/execution grant. Single-flights runtime creation, rejects while Pi is streaming or compacting, waits for `agent_settled`, diffs projected events by native entry identity, stages and acknowledges outbox entries, and reports the resulting state (with an outcome when execution settles). |
@@ -188,8 +188,10 @@ model.
   hints, capped at 512 events, never assigned a cursor, and never replayed. A
   tool call enters durable history once its result entry exists, positioned at
   that result so a reader past the call position still receives the terminal
-  state. Each read drains the live buffer once, so a reconnecting reader cannot
-  duplicate streamed fragments; canonical history remains the source of truth.
+  state; an aborted/errored call without a result is published at the call
+  position. Each read drains the live buffer once, so a reconnecting reader
+  cannot duplicate streamed fragments; canonical history remains the source of
+  truth.
 - **Append-only history.** A later `context_edit` is reported as a
   `pi.context_edit.v1` host event and never rewrites the content already
   published at an earlier position.
