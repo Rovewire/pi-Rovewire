@@ -1,0 +1,105 @@
+import { createHash } from 'node:crypto';
+import { join } from 'node:path';
+import { canonicalJson } from './canonical.js';
+import { HostError } from './errors.js';
+import { atomicWrite, createJsonExclusive, ensureDir, readJson, readJsonSettled, removeIfExists } from './store.js';
+import type { RequestRecord } from './types.js';
+
+const TERMINAL_STATES: ReadonlySet<RequestRecord['state']> = new Set([
+  'completed',
+  'failed',
+  'cancelled',
+  'outcome_unknown'
+]);
+
+export interface BeginRequest {
+  request_id: string;
+  requester: string;
+  session_id: string;
+  native_session_id: string;
+  prompt: string;
+  profile_digest?: string;
+}
+
+export class RequestJournal {
+  constructor(private readonly root: string) {}
+
+  private dir(requester: string, sessionId: string): string {
+    const key = createHash('sha256').update(`${requester}\n${sessionId}`).digest('hex');
+    return join(this.root, key);
+  }
+
+  private path(requester: string, sessionId: string, requestId: string): string {
+    const key = createHash('sha256').update(requestId).digest('hex');
+    return join(this.dir(requester, sessionId), `${key}.json`);
+  }
+
+  fingerprint(request: BeginRequest): string {
+    return createHash('sha256')
+      .update(canonicalJson({
+        request_id: request.request_id,
+        requester: request.requester,
+        session_id: request.session_id,
+        native_session_id: request.native_session_id,
+        prompt: request.prompt,
+        profile_digest: request.profile_digest ?? null
+      }))
+      .digest('hex');
+  }
+
+  async begin(request: BeginRequest): Promise<{ record: RequestRecord; created: boolean }> {
+    await ensureDir(this.dir(request.requester, request.session_id));
+    const path = this.path(request.requester, request.session_id, request.request_id);
+    const fingerprint = this.fingerprint(request);
+    const now = new Date().toISOString();
+    const record: RequestRecord = {
+      request_id: request.request_id,
+      requester: request.requester,
+      session_id: request.session_id,
+      native_session_id: request.native_session_id,
+      fingerprint,
+      prompt: request.prompt,
+      ...(request.profile_digest ? { profile_digest: request.profile_digest } : {}),
+      state: 'accepted',
+      created_at: now,
+      updated_at: now
+    };
+    // Exclusive create is the single-writer gate for a request ID: concurrent
+    // duplicates lose the race and observe the winner's record instead of
+    // executing the prompt twice.
+    if (await createJsonExclusive(path, record)) return { record, created: true };
+    const existing = await readJsonSettled<RequestRecord>(path);
+    if (!existing) {
+      throw new HostError('execution_failed', 'request record vanished during exclusive create');
+    }
+    if (existing.fingerprint !== fingerprint) {
+      throw new HostError('conflict', 'request ID was reused with a different fingerprint');
+    }
+    return { record: existing, created: false };
+  }
+
+  async update(record: RequestRecord, patch: Partial<RequestRecord>): Promise<RequestRecord> {
+    const path = this.path(record.requester, record.session_id, record.request_id);
+    // Re-read inside the caller's per-request serialization so a stale snapshot
+    // cannot overwrite a newer terminal state written by submit or cancel.
+    const current = (await readJsonSettled<RequestRecord>(path)) ?? record;
+    if (TERMINAL_STATES.has(current.state) && patch.state !== undefined && patch.state !== current.state) {
+      return current;
+    }
+    const next: RequestRecord = {
+      ...current,
+      ...patch,
+      updated_at: new Date().toISOString()
+    };
+    await atomicWrite(path, JSON.stringify(next));
+    return next;
+  }
+
+  async lookup(requester: string, sessionId: string, requestId: string): Promise<RequestRecord | undefined> {
+    return readJson<RequestRecord>(this.path(requester, sessionId, requestId));
+  }
+
+  async remove(requester: string, sessionId: string, requestId: string): Promise<void> {
+    await removeIfExists(this.path(requester, sessionId, requestId));
+  }
+}
