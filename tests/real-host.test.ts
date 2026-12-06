@@ -173,6 +173,9 @@ test(
 
     // The adapter sees the closed session by workspace path.
     let host = new PiHostService(config);
+    t.after(async () => {
+      await host.close().catch(() => undefined);
+    });
     let catalog = await host.catalog('desktop');
     assert.deepEqual(catalog.workspaces.map((entry) => entry.workspace_id), ['ws-real', 'ws-readonly']);
     const listed = catalog.sessions.find((entry) => entry.native_session_id === SESSION_ID);
