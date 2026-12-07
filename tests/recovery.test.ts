@@ -6,7 +6,7 @@ import { PiHostService, type PiHostConfig } from '../src/host.js';
 import { RequestJournal } from '../src/journal.js';
 import { Outbox, type PendingEvent } from '../src/outbox.js';
 import { validateProfile } from '../src/profile.js';
-import { LocalReplayLog } from '../src/recovery.js';
+import { LocalReplayLog, type ReplayEntry, type ReplaySink } from '../src/recovery.js';
 import type { RequestRecord } from '../src/types.js';
 import {
   FakeRuntimeFactory,
@@ -214,8 +214,20 @@ test(
     };
     await stagePending(env, attemptId, pending);
 
-    const report = await host.recover();
+    const log = new LocalReplayLog(join(env.stateDir, 'replay'));
+    const seen: ReplayEntry[] = [];
+    const hook: ReplaySink = {
+      replay: async (entry) => {
+        seen.push(entry);
+        return log.replay(entry);
+      }
+    };
+    const report = await host.recover(hook);
     assert.equal(report.scanned, 1);
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0]?.ingress_id, pending.ingress_id);
+    assert.equal(seen[0]?.request_id, 'lost-ack');
+    assert.equal(seen[0]?.native_session_id, env.sessionId);
     assert.equal(report.resolved, 1);
     assert.equal(report.replayed, 1);
     assert.equal(report.duplicated, 0);
@@ -232,7 +244,6 @@ test(
     assert.equal(outboxAfter.position, 1);
     assert.equal(outboxAfter.pending, undefined);
 
-    const log = new LocalReplayLog(join(env.stateDir, 'replay'));
     const delivered = await log.list();
     assert.equal(delivered.length, 1);
     assert.equal(delivered[0]?.ingress_id, pending.ingress_id);
