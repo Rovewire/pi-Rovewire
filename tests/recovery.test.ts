@@ -38,6 +38,7 @@ function hostFor(
         title: 'Workspace A',
         path: env.workspace,
         read_peers: ['alice'],
+        continue_peers: ['alice'],
         create_peers: ['alice']
       }
     ],

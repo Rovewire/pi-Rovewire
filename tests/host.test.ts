@@ -41,6 +41,7 @@ function hostFor(
         title: 'Workspace A',
         path: env.workspace,
         read_peers: ['alice'],
+        continue_peers: ['alice'],
         create_peers: ['alice']
       },
       {
@@ -48,6 +49,7 @@ function hostFor(
         title: 'Workspace B',
         path: env.otherWorkspace,
         read_peers: ['bob'],
+        continue_peers: [],
         create_peers: []
       }
     ],
@@ -568,8 +570,8 @@ test(
       hostError('grant_denied')
     );
 
-    // Bob now has the execution grant but never opened the session for write.
-    workspace.create_peers = ['alice', 'bob'];
+    // Bob now has the continuation grant but never opened the session for write.
+    workspace.continue_peers = ['alice', 'bob'];
     await assert.rejects(
       host.submit('bob', readOpen.session_id, 'bob-write-2', 'must not execute', undefined),
       hostError('session_not_exclusive')
@@ -727,6 +729,7 @@ test('revocation removes catalog, history, detail, and submit without executing'
   const workspace = host.config.workspaces[0];
   assert.ok(workspace);
   workspace.read_peers = [];
+  workspace.continue_peers = [];
   workspace.create_peers = [];
 
   assert.deepEqual((await host.catalog('alice')).workspaces, []);
@@ -1044,8 +1047,9 @@ test('unpaired, read-only, and revoked peers execute zero turns', { skip: needsP
   const workspace = host.config.workspaces[0];
   assert.ok(workspace);
 
-  // Bob may read but holds no execution grant.
+  // Bob may read but holds no continue grant.
   workspace.read_peers = ['alice', 'bob'];
+  workspace.continue_peers = ['alice'];
   workspace.create_peers = ['alice'];
   await assert.rejects(
     host.submit('bob', sessionId, 'bob-turn', 'must not execute', undefined),
@@ -1060,6 +1064,7 @@ test('unpaired, read-only, and revoked peers execute zero turns', { skip: needsP
 
   // Revoking Alice disables the previously authorized peer.
   workspace.read_peers = [];
+  workspace.continue_peers = [];
   workspace.create_peers = [];
   assert.deepEqual((await host.catalog('alice')).workspaces, []);
   await assert.rejects(
@@ -1132,3 +1137,103 @@ test(
     assert.equal(factory.promptCount, 0);
   }
 );
+test('continue, create, and read grants stay independent', { skip: needsPi }, async (t) => {
+  const env = await createTestEnvironment();
+  let turn = 0;
+  const factory = new FakeRuntimeFactory({
+    sessionId: env.sessionId,
+    entries: writableSyntheticEntries(),
+    onPrompt: (message, runtime) => {
+      turn += 1;
+      runtime.append(...turnEntries(turn, message));
+      runtime.settle({ type: 'agent_settled', aborted: false });
+    }
+  });
+  const host = hostFor(env, factory);
+  t.after(async () => {
+    await host.close();
+    await rm(env.root, { recursive: true, force: true });
+  });
+
+  const workspace = host.config.workspaces[0];
+  assert.ok(workspace);
+  workspace.read_peers = ['alice', 'reader'];
+  workspace.continue_peers = [];
+  workspace.create_peers = [];
+
+  // Read-only peer: history is readable, writes are not.
+  const readerOpen = await host.open('reader', {
+    workspace_id: 'ws-a',
+    native_session_id: env.sessionId,
+    mode: 'read'
+  });
+  const readerHistory = await host.read('reader', readerOpen.session_id, 0, 64);
+  assert.ok(readerHistory.events.length > 0);
+  await assert.rejects(
+    host.open('reader', {
+      workspace_id: 'ws-a',
+      native_session_id: env.sessionId,
+      mode: 'write',
+      attestation: 'operator_closed'
+    }),
+    hostError('grant_denied')
+  );
+  await assert.rejects(
+    host.submit('reader', readerOpen.session_id, 'reader-turn', 'must not execute', undefined),
+    hostError('grant_denied')
+  );
+
+  // Continue-only peer: no create grant, but can write-open and submit.
+  workspace.continue_peers = ['continuer'];
+  await assert.rejects(
+    host.create('continuer', { workspace_id: 'ws-a', request_id: 'continuer-create' }),
+    hostError('grant_denied')
+  );
+  const continued = await host.open('continuer', {
+    workspace_id: 'ws-a',
+    native_session_id: env.sessionId,
+    mode: 'write',
+    attestation: 'operator_closed'
+  });
+  const continuedTurn = await host.submit(
+    'continuer',
+    continued.session_id,
+    'continue-1',
+    'continue prompt',
+    undefined
+  );
+  assert.equal(continuedTurn.state, 'completed');
+  assert.equal(factory.promptCount, 1);
+
+  // A different continue peer does not inherit the recorded write peer.
+  workspace.continue_peers = ['continuer', 'alice'];
+  await assert.rejects(
+    host.submit('alice', continued.session_id, 'alice-turn', 'must not execute', undefined),
+    hostError('session_not_exclusive')
+  );
+  assert.equal(factory.promptCount, 1);
+
+  // Create-only peer: create works, submit stays denied until continue is granted.
+  workspace.create_peers = ['creator'];
+  const created = await host.create('creator', {
+    workspace_id: 'ws-a',
+    request_id: 'creator-create'
+  });
+  await assert.rejects(
+    host.submit('creator', created.session_id, 'creator-denied', 'must not execute', undefined),
+    hostError('grant_denied')
+  );
+  assert.equal(factory.promptCount, 1);
+
+  workspace.continue_peers = ['continuer', 'alice', 'creator'];
+  const creatorTurn = await host.submit(
+    'creator',
+    created.session_id,
+    'creator-allowed',
+    'creator prompt',
+    undefined
+  );
+  assert.equal(creatorTurn.state, 'completed');
+  assert.equal(factory.promptCount, 2);
+  assert.equal(factory.calls.length, 2);
+});

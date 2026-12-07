@@ -125,6 +125,7 @@ test(
           title: 'Real Pi workspace',
           path: workspace,
           read_peers: ['desktop'],
+          continue_peers: ['desktop'],
           create_peers: ['desktop']
         },
         {
@@ -132,6 +133,7 @@ test(
           title: 'Read-only workspace',
           path: readonlyWorkspace,
           read_peers: ['desktop'],
+          continue_peers: [],
           create_peers: []
         }
       ],

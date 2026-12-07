@@ -29,6 +29,7 @@ function hostFor(env: TestEnvironment, factory: FakeRuntimeFactory): PiHostServi
         title: 'Workspace A',
         path: env.workspace,
         read_peers: ['alice'],
+        continue_peers: ['alice'],
         create_peers: ['alice']
       },
       {
@@ -36,6 +37,7 @@ function hostFor(env: TestEnvironment, factory: FakeRuntimeFactory): PiHostServi
         title: 'Workspace B',
         path: env.otherWorkspace,
         read_peers: ['bob'],
+        continue_peers: [],
         create_peers: []
       }
     ],

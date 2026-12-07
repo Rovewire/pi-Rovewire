@@ -47,6 +47,7 @@ export interface WorkspaceConfig {
   title: string;
   path: string;
   read_peers: string[] | '*';
+  continue_peers: string[] | '*';
   create_peers: string[] | '*';
 }
 
@@ -56,6 +57,7 @@ export interface PiHostConfig {
   agentDir: string;
   stateDir: string;
   piCli: string;
+  instanceId?: string;
   piPackageEntry?: string;
   provider?: string;
   model?: string;
@@ -146,7 +148,7 @@ interface DetailRecord {
 }
 
 export class PiHostService {
-  private readonly owner = `pi-rovewire-${process.pid}-${randomUUID()}`;
+  private readonly owner: string;
   private readonly runtimes = new Map<string, PiRuntime>();
   private readonly live = new Map<string, LiveEvent[]>();
   private readonly unsubscribers = new Map<string, () => void>();
@@ -172,6 +174,7 @@ export class PiHostService {
   private readonly journalTails = new Map<string, Promise<void>>();
 
   constructor(readonly config: PiHostConfig) {
+    this.owner = `pi-rovewire-${config.instanceId ?? process.pid}-${randomUUID()}`;
     for (const [label, value] of [
       ['stateDir', config.stateDir],
       ['agentDir', config.agentDir],
@@ -239,9 +242,12 @@ export class PiHostService {
     if (mode !== 'read' && mode !== 'write') {
       throw new HostError('invalid_request', 'open mode must be read or write');
     }
-    const workspace = this.requireWorkspace(peer, request.workspace_id);
-    if (mode === 'write' && !this.canCreate(peer, workspace)) {
-      throw new HostError('grant_denied', 'workspace does not allow execution for this peer');
+    const workspace =
+      mode === 'write'
+        ? this.workspaceById(request.workspace_id)
+        : this.requireWorkspace(peer, request.workspace_id);
+    if (mode === 'write' && !this.canContinue(peer, workspace)) {
+      throw new HostError('grant_denied', 'workspace does not allow continuing sessions for this peer');
     }
     const sessionPath = await findSessionPath(
       request.native_session_id,
@@ -328,7 +334,7 @@ export class PiHostService {
     if (this.closing) {
       throw new HostError('gateway_unavailable', 'the adapter is shutting down');
     }
-    const workspace = this.requireWorkspace(peer, request.workspace_id);
+    const workspace = this.workspaceById(request.workspace_id);
     if (!this.canCreate(peer, workspace)) {
       throw new HostError('grant_denied', 'workspace does not allow new sessions for this peer');
     }
@@ -355,7 +361,7 @@ export class PiHostService {
   }
 
   private async createInner(peer: string, request: CreateRequest): Promise<OpenResult> {
-    const workspace = this.requireWorkspace(peer, request.workspace_id);
+    const workspace = this.workspaceById(request.workspace_id);
     if (!this.canCreate(peer, workspace)) {
       throw new HostError('grant_denied', 'workspace does not allow new sessions for this peer');
     }
@@ -565,10 +571,11 @@ export class PiHostService {
     if (this.closing) {
       throw new HostError('gateway_unavailable', 'the adapter is shutting down');
     }
-    const binding = await this.requireBinding(peer, sessionId);
-    const workspace = this.requireWorkspace(peer, binding.workspace_id);
-    if (!this.canCreate(peer, workspace)) {
-      throw new HostError('grant_denied', 'workspace does not allow execution for this peer');
+    const binding = await this.loadBinding(sessionId);
+    if (!binding) throw new HostError('not_found', 'session binding not found');
+    const workspace = this.workspaceById(binding.workspace_id);
+    if (!this.canContinue(peer, workspace)) {
+      throw new HostError('grant_denied', 'workspace does not allow continuing sessions for this peer');
     }
     if (binding.write_peer !== peer) {
       throw new HostError(
@@ -775,7 +782,12 @@ export class PiHostService {
     attemptId: string,
     requestId: string
   ): Promise<CancelResult> {
-    const binding = await this.requireBinding(peer, sessionId);
+    const binding = await this.loadBinding(sessionId);
+    if (!binding) throw new HostError('not_found', 'session binding not found');
+    const workspace = this.workspaceById(binding.workspace_id);
+    if (!this.canContinue(peer, workspace)) {
+      throw new HostError('grant_denied', 'workspace does not allow continuing sessions for this peer');
+    }
     const runtime = this.runtimes.get(sessionId);
     if (!runtime) {
       throw new HostError(
@@ -1261,15 +1273,24 @@ export class PiHostService {
     return binding;
   }
 
-  private requireWorkspace(peer: string, workspaceId: string): WorkspaceConfig {
+  private workspaceById(workspaceId: string): WorkspaceConfig {
     const workspace = this.config.workspaces.find((item) => item.id === workspaceId);
     if (!workspace) throw new HostError('not_found', 'workspace is not registered');
+    return workspace;
+  }
+
+  private requireWorkspace(peer: string, workspaceId: string): WorkspaceConfig {
+    const workspace = this.workspaceById(workspaceId);
     if (!this.canRead(peer, workspace)) throw new HostError('grant_denied', 'workspace is not readable');
     return workspace;
   }
 
   private canRead(peer: string, workspace: WorkspaceConfig): boolean {
     return workspace.read_peers === '*' || workspace.read_peers.includes(peer);
+  }
+
+  private canContinue(peer: string, workspace: WorkspaceConfig): boolean {
+    return workspace.continue_peers === '*' || workspace.continue_peers.includes(peer);
   }
 
   private canCreate(peer: string, workspace: WorkspaceConfig): boolean {
