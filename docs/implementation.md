@@ -17,8 +17,9 @@ proposal; it does not implement the proposed wire capability.
 | `src/protocol.ts` | Local request and response union for `catalog`, `open`, `create`, `read`, `submit`, `cancel`, `detail`, and `lookup`, plus the `LocalFrame` envelope. | — |
 | `src/server.ts` | Loopback TCP server. Four-byte big-endian length framing, one request per connection, 256 KiB request and 8 MiB response bounds, 15 s socket timeout, 32-connection cap, constant-time 64-hex token check, dispatch into `PiHostService`. | TCP `127.0.0.1` by default |
 | `src/client.ts` | Loopback client matching the server framing; 90 s default timeout; maps error frames to `HostError`. | TCP |
-| `src/host.ts` | Core orchestration. Implements all host operations, workspace/peer authorization, session bindings, runtime lifecycle, live buffers, detail storage, and outcome mapping. | `stateDir` plus Pi runtime |
-| `src/lease.ts` | Advisory per-session exclusive lease. Published atomically through an exclusive hard link or exclusive create; records owner, PID, attestation, and timestamps. Allows takeover only when the owner matches or the recorded PID is gone; a stale heartbeat with a live PID stays busy. | `stateDir/leases/<sha256(session_id)>.json` |
+| `src/host.ts` | Core orchestration. Implements all host operations, independent read/continue/create workspace grants, session bindings, runtime lifecycle, live buffers, detail storage, and outcome mapping. | `stateDir` plus Pi runtime |
+| `src/cli.ts` | `pi-rovewire serve` entry point for a Gateway supervisor: parses the supplied serve flags, reads the token file, constructs `PiHostService` and `LocalHostServer`, and closes both on `SIGINT`/`SIGTERM`. It never reads a Gateway config file or `secret_key`, and writes no stdout. | Token file, TCP listener, `stateDir` |
+| `src/lease.ts` | Advisory per-session exclusive lease. Published atomically through an exclusive hard link or exclusive create; records owner (including an optional adapter instance ID), PID, attestation, and timestamps. Allows takeover only when the owner matches or the recorded PID is gone; a stale heartbeat with a live PID stays busy. | `stateDir/leases/<sha256(session_id)>.json` |
 | `src/journal.ts` | Durable request journal keyed by requester, session, and request ID. Creates the record with an exclusive `wx` open, so concurrent duplicates observe the winner instead of executing twice. Stores a canonical fingerprint and rejects the same request ID with a different fingerprint. | `stateDir/requests/.../<sha256(request_id)>.json` |
 | `src/outbox.ts` | Per-attempt outbox primitive. Reserves an attempt, stages one pending event, acknowledges it by matching ingress ID, and stores a terminal outcome. Ingress IDs are `<attempt_id>/<position>`. Terminal outcomes are sticky. | `stateDir/outbox/<attempt_id>.json` |
 | `src/recovery.ts` | Adapter-local recovery primitives: journal state classification, read-only receipt inspection from persisted native entries, an idempotent replay sink interface, and the default local replay log keyed by ingress ID. | `stateDir/replay/` through the default sink |
@@ -36,27 +37,31 @@ proposal; it does not implement the proposed wire capability.
 1. **catalog** filters configured workspaces by `read_peers`, calls
    `listSessions()` for each, and adds `busy` only when this process holds a
    runtime for that session.
-2. **open** finds the session file through `SessionManager` (with a header-scan
-   fallback), verifies the native ID and `cwd`, creates a binding if missing,
-   acquires the lease for `write` mode, and projects the full history.
-3. **create** validates the profile, derives a deterministic native ID from
-   `(peer, workspace_id, request_id)`, spawns Pi with `--session-id`, verifies
-   the returned ID and file, writes the binding with `adapter_created`
-   attestation, and acquires the lease.
+2. **open** verifies the session file through `SessionManager` (with a
+   header-scan fallback), the native ID, and `cwd`. Read mode requires the read
+   grant, creates a binding if missing, and projects the full history. Write mode
+   requires the continue grant instead, acquires the lease, records the write
+   peer, and does not return history.
+3. **create** requires the create grant, validates the profile, derives a
+   deterministic native ID from `(peer, workspace_id, request_id)`, spawns Pi
+   with `--session-id`, verifies the returned ID and file, writes the binding
+   with `adapter_created` attestation, and acquires the lease. The create grant
+   does not imply permission to submit later, and it does not require a read
+   grant.
 4. **read** re-reads the session file, projects all entries, filters entries
    after the requested native position, returns a bounded page, the live buffer,
    gaps, `has_more`, and `adaptation_complete` (false after a fatal gap).
-5. **submit** checks request bounds, binding, workspace, profile, and an
-   existing journal record before the lease. It then acquires the lease, writes
-   the journal entry before calling Pi, single-flights runtime creation, rejects
-   while streaming or compacting, waits for `agent_settled`, diffs projected
-   events by native entry identity, stages and acknowledges each outbox entry,
-   derives the terminal outcome from the last assistant message, and updates the
-   journal. A prompt rejected before a run starts stays retryable; ambiguous
-   transport failures become `outcome_unknown`.
-6. **cancel** requires an owned lease and an open runtime, matches the journal
-   record to the attempt, sends `abort`, and only succeeds with
-   `agent_settled.aborted === true`.
+5. **submit** checks request bounds, binding, workspace, continue grant, profile,
+   and an existing journal record before the lease. It then acquires the lease,
+   writes the journal entry before calling Pi, single-flights runtime creation,
+   rejects while streaming or compacting, waits for `agent_settled`, diffs
+   projected events by native entry identity, stages and acknowledges each
+   outbox entry, derives the terminal outcome from the last assistant message,
+   and updates the journal. A prompt rejected before a run starts stays
+   retryable; ambiguous transport failures become `outcome_unknown`.
+6. **cancel** requires the continue grant, an owned lease, and an open runtime,
+   matches the journal record to the attempt, sends `abort`, and only succeeds
+   with `agent_settled.aborted === true`.
 7. **detail** validates `sha256/<hex>`, loads the local detail record, checks
    that the peer can read the owning session, and re-verifies the content digest.
 8. **lookup** checks the binding and returns the journal record, or no record.
@@ -100,6 +105,10 @@ directory. It does not write into Pi's global configuration.
   read; the outbox cursor is local only.
 - No conformance or compatibility tests against a Gateway or DSH.
 - `lookup` returns `null` for a missing record, matching `src/protocol.ts`.
+- `src/cli.ts` is only a supervisor spawn surface. It accepts the documented
+  serve arguments and a token file; it does not read a Gateway config file,
+  receive `secret_key`, negotiate a readiness frame, or implement a wire
+  capability. Its stdout stays empty.
 
 ### Recovery and execution
 
@@ -151,8 +160,9 @@ directory. It does not write into Pi's global configuration.
   binding; later write opens and post-restart submits reuse that recorded
   attestation. `submit` does not accept an attestation: it requires that the
   calling peer already performed the write open and is recorded as
-  `write_peer`, and that the peer still holds the workspace create/execution
-  grant. A read grant alone cannot write or submit.
+  `write_peer`, and that the peer still holds the workspace continue
+  grant. A read grant alone cannot write or submit, and a create grant does not
+  grant continuation.
 - `SessionLease.heartbeat()` exists but is never called. `acquire()` treats a
   lease as busy while the recorded owner PID is alive, even with a stale
   heartbeat, so another adapter cannot take over a live session through expiry.
@@ -252,14 +262,15 @@ directory. It does not write into Pi's global configuration.
 ### Test coverage
 
 - Covered: persistence (outbox, journal, lease), projection, profile validation,
-  host behaviour with a fake runtime, read-vs-write grants, revocation, unpaired
-  and disabled peers, concurrent-create fingerprints, crashed-runtime replacement,
-  isolation flags, live-delta draining, transient live events before settlement,
-  busy double-write rejection, cancellation evidence and post-restart
-  unsupportedness, private-content exclusion, the loopback server/client
-  transport, adapter recovery (completed restart, lost acknowledgement replay,
-  crash before receipt), and two opt-in real Pi tests (runtime-level and
-  host-level, including recovery on host restart).
+  host behaviour with a fake runtime, independent read/continue/create grants,
+  revocation, unpaired and disabled peers, concurrent-create fingerprints,
+  crashed-runtime replacement, isolation flags, live-delta draining, transient
+  live events before settlement, busy double-write rejection, cancellation
+  evidence and post-restart unsupportedness, private-content exclusion, the
+  loopback server/client transport, serve argument parsing and token-file
+  validation, loopback CLI start/stop, the spawned bin, adapter recovery
+  (completed restart, lost acknowledgement replay, crash before receipt), and
+  three opt-in real Pi tests (runtime-level, host-level, and CLI serve smoke).
 - Not covered: server restart with a live client, Gateway/DSH integration, a
   Gateway/Core consumer of the replay hook, and macOS execution.
 - The real Pi tests use an isolated temp workspace, agent dir, session dir, a

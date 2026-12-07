@@ -6,11 +6,11 @@ discovers existing Pi sessions, opens them by native session ID, projects Pi
 transcript entries into Rovewire events, and submits serial turns through Pi's
 RPC mode.
 
-**Status: local-only `0.0.1`, not published.** The adapter runs as a library and
-a loopback TCP service. It is **not** connected to a Rovewire Gateway, Core, or
-DSH, and the host-session wire capability it targets is still awaiting interface
-review. The local protocol in `src/protocol.ts` is adapter-local; it is not a
-frozen wire contract.
+**Status: local-only `0.0.1`, not published.** The adapter runs as a library, a
+loopback TCP service, and a `pi-rovewire serve` process for a Gateway supervisor.
+It is **not** connected to a Rovewire Gateway, Core, or DSH, and the host-session
+wire capability it targets is still awaiting interface review. The local
+protocol in `src/protocol.ts` is adapter-local; it is not a frozen wire contract.
 
 ## What works locally
 
@@ -20,10 +20,10 @@ loopback protocol:
 | Operation | Behaviour |
 | --- | --- |
 | `catalog` | Lists configured workspaces and Pi sessions discovered through Pi's `SessionManager`. Requires the Pi package (see Requirements). |
-| `open` | Resolves a Pi session file by native ID, verifies its `cwd` against the workspace, projects history, and (in `write` mode) acquires an exclusive session lease. A read grant can open history but cannot write; `write` mode and `submit` require the workspace create/execution grant. Writing to a discovered session requires an explicit `operator_closed` attestation on the first write open; later write opens reuse the recorded binding. Only the peer recorded by that write open may submit. |
-| `create` | Spawns Pi with a deterministic session ID, verifies the created ID, writes a binding, and acquires the lease. Requires the workspace create grant. |
+| `open` | Resolves a Pi session file by native ID, verifies its `cwd` against the workspace, projects history, and (in `write` mode) acquires an exclusive session lease. A read grant can open history but cannot write; `write` mode requires the workspace continue grant. Writing to a discovered session requires an explicit `operator_closed` attestation on the first write open; later write opens reuse the recorded binding. Only the peer recorded by that write open may submit. |
+| `create` | Spawns Pi with a deterministic session ID, verifies the created ID, writes a binding, and acquires the lease. Requires the workspace create grant; it does not imply a continue grant. |
 | `read` | Re-projects the session file, pages by native entry position, and drains the in-memory live buffer exactly once. Reports `adaptation_complete: false` after a fatal native gap. |
-| `submit` | Checks the journal before the lease so a lost receipt returns the original state. Requires an existing write open by the same peer and the create/execution grant. Single-flights runtime creation, rejects while Pi is streaming or compacting, waits for `agent_settled`, diffs projected events by native entry identity, stages and acknowledges outbox entries, and reports the resulting state (with an outcome when execution settles). |
+| `submit` | Checks the journal before the lease so a lost receipt returns the original state. Requires an existing write open by the same peer and the workspace continue grant. Single-flights runtime creation, rejects while Pi is streaming or compacting, waits for `agent_settled`, diffs projected events by native entry identity, stages and acknowledges outbox entries, and reports the resulting state (with an outcome when execution settles). |
 | `cancel` | Sends `abort` and only reports `cancelled` when `agent_settled.aborted === true` is observed for the matching live run. |
 | `detail` | Reads a SHA-256 addressed tool detail, authorizes an owning session the peer can read, and re-verifies its digest. `read`/`submit` return only `detail_ref`, never inline raw tool data. |
 | `lookup` | Returns the stored request-journal record without re-executing the prompt. |
@@ -42,14 +42,16 @@ Implementation coverage in this tree:
 - `tests/profile.test.ts` — profile validation and capability rejection.
 - `tests/host.test.ts` — service behaviour against a fake Pi runtime.
 - `tests/contract.test.ts` — loopback server/client round-trips, token checks, loopback-only binding, and authorization.
+- `tests/cli.test.ts` — serve argument parsing, token-file validation, loopback start/stop, the spawned bin, and catalog wiring.
 - `tests/recovery.test.ts` — adapter restart, lost outbox acknowledgement, crash-before-receipt, native-session reopen, and private-content recovery.
 - `tests/real-pi.test.ts` — opt-in real Pi runtime integration (skipped unless `PI_ROVEWIRE_REAL=1`).
 - `tests/real-host.test.ts` — opt-in real Pi host end-to-end: discovery, binding, history import, serial submits, tool projection, busy rejection, cancellation, and restart (skipped unless `PI_ROVEWIRE_REAL=1`).
+- `tests/cli-real.test.ts` — opt-in real Pi CLI serve smoke: catalog, open, submit, tool detail, and shutdown (skipped unless `PI_ROVEWIRE_REAL=1`).
 
-The two real tests are the only paths that spawn actual Pi RPC processes, and they
-drive them against a local mock provider. Everything else uses a fake runtime, a
-synthetic session file, or in-process projection. No DSH or Gateway end-to-end
-test exists.
+The opt-in real tests are the only paths that spawn actual Pi RPC processes, and
+they drive them against a local mock provider. Everything else uses a fake
+runtime, a synthetic session file, or in-process projection. No DSH or Gateway
+end-to-end test exists.
 
 ## What is not wired
 
@@ -60,7 +62,8 @@ test exists.
 - No token-level durable streaming: see [Security boundaries](#security-boundaries).
 - No remote peer authentication; the loopback service trusts the configured token
   and the `peer` string supplied in each frame.
-- No published package, CLI, or release pipeline.
+- No published package or release pipeline. The `pi-rovewire serve` bin is a
+  local supervisor spawn surface, not a Gateway implementation.
 
 The design note that defines the intended wire shape lives outside this
 repository in the Rovewire `dsh2pi` design workspace
@@ -74,6 +77,7 @@ repository in the Rovewire `dsh2pi` design workspace
 | npm | Any npm that supports lockfile v3; verified with npm `11.13.0`. |
 | Pi CLI | `1.8.0`, invoked as `pi --mode rpc`. Pass the JS bundle path (`dist/bundle/cli.js`), not the Windows `.cmd` shim. |
 | Pi package | `@earendil-works/pi-coding-agent@1.8.0` (optional peer). Needed for session discovery. Install it or point `piPackageEntry` at its `dist/index.js`. |
+| CLI | `pi-rovewire serve` from `dist/cli.js` after `npm run build`. |
 
 Windows is the only runtime verified so far. CI covers type-check, build, and the
 non-real tests on Linux; macOS has not been run.
@@ -114,7 +118,8 @@ credentials, or sessions.
 
 ## Using the adapter
 
-The adapter is a library, not a CLI. A minimal local setup:
+The adapter ships as a library and as a `pi-rovewire serve` process for a Gateway
+supervisor. A minimal library setup:
 
 ```ts
 import { PiHostService, LocalHostServer } from '@rovewire-labs/pi-rovewire';
@@ -126,6 +131,7 @@ const host = new PiHostService({
       title: 'Demo',
       path: '/absolute/path/to/workspace',
       read_peers: '*',
+      continue_peers: '*',
       create_peers: '*'
     }
   ],
@@ -144,8 +150,52 @@ const { port } = await server.listen();
 
 A caller uses `PiHostClient` with the same port, token, and a `peer` label. The
 server binds to `127.0.0.1` by default. All state (bindings, leases, request
-journal, outbox, and tool details) is written under `stateDir`; protect it as
-sensitive data.
+journal, outbox, replay log, and tool details) is written under `stateDir`;
+protect it as sensitive data.
+
+### Workspace grants
+
+Each workspace has three independent peer lists:
+
+- `read_peers` covers catalog, read-mode open, history, detail, and lookup.
+- `continue_peers` covers write-mode open, submit, and cancel for an existing
+  session.
+- `create_peers` covers `create` only.
+
+The grants are independent: a peer can write-open and submit with a continue
+grant and no read grant, or create with a create grant and no read grant. A
+create grant does not imply continuation: a peer can create a session and still
+be unable to submit until it is also in `continue_peers`. The recorded write peer
+rule remains: after a write open, only that peer may submit, even if another peer
+holds a continue grant.
+
+### CLI under a supervisor
+
+The package installs the `pi-rovewire` bin (`dist/cli.js`). The Gateway appends
+these arguments after the operator's `spawn.args`:
+
+```sh
+pi-rovewire serve \
+  --address 127.0.0.1:4300 \
+  --token-file /run/rovewire/pi.token \
+  --instance-id gateway-1 \
+  --data-dir /var/lib/pi-rovewire \
+  --agent-dir /var/lib/pi/agent \
+  --session-dir /var/lib/pi/sessions \
+  --workspaces-json '[{"id":"demo","title":"Demo","path":"/srv/demo","read_peers":["gateway-1"],"continue_peers":["gateway-1"],"create_peers":["gateway-1"]}]' \
+  --pi-cli /opt/pi/dist/bundle/cli.js \
+  --pi-package /opt/pi/dist/index.js \
+  --provider local \
+  --model model-a \
+  --tools read,bash
+```
+
+`--pi-cli`, `--pi-package`, `--provider`, `--model`, and `--tools` are optional;
+`--tools` is comma-separated. The process reads the token from `--token-file`,
+uses only the supplied arguments, and never reads a Gateway config file or a
+`secret_key`. It writes diagnostics to stderr only, so stdout stays empty for the
+Gateway readiness frame, and it closes the server and host on `SIGINT` or
+`SIGTERM`. The listener still refuses any non-loopback address.
 
 ## Security boundaries
 
@@ -230,7 +280,12 @@ model.
   is truncated and reported as a gap; oversized tool details are dropped and
   reported. Live deltas are bounded per fragment but the buffer is count-capped.
 - **Loopback only.** `LocalHostServer` refuses to bind any non-loopback address;
-  remote exposure requires a different transport and is out of scope.
+  remote exposure requires a different transport and is out of scope. The
+  `serve` CLI passes its `--address` host through this same check.
+- **CLI input scope.** `pi-rovewire serve` reads its token from `--token-file`
+  and constructs the host from the supplied serve arguments. It does not read a
+  Gateway configuration file, does not accept `secret_key`, and writes only
+  diagnostics to stderr; stdout stays empty for the supervisor readiness frame.
 
 ## Interface review status
 
@@ -255,6 +310,7 @@ review.
 | Path | Purpose |
 | --- | --- |
 | `src/host.ts` | Host service: catalog/open/create/read/submit/cancel/detail/lookup, bindings, runtimes. |
+| `src/cli.ts` | `pi-rovewire serve` bin for a Gateway supervisor: argument parsing, token-file read, host/server construction, signal shutdown. |
 | `src/server.ts`, `src/client.ts` | Loopback TCP transport with length-prefixed JSON and bearer-token check. |
 | `src/protocol.ts` | Local request/response types. Not a wire contract. |
 | `src/lease.ts`, `src/journal.ts`, `src/outbox.ts` | Session lease, request deduplication journal, durable attempt outbox. |
