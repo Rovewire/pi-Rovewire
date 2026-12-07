@@ -8,6 +8,16 @@ import { Outbox, type OutboxState } from './outbox.js';
 import { projectLive, projectSession, inferSettled, nativeIndexMap, selectActiveBranch, terminalOutcome } from './projection.js';
 import { validateProfile } from './profile.js';
 import {
+  LocalReplayLog,
+  emptyRecoveryReport,
+  inspectReceipt,
+  isTerminalRequestState,
+  type RecoveryRecord,
+  type RecoveryReport,
+  type ReplayEntry,
+  type ReplaySink
+} from './recovery.js';
+import {
   canonicalWorkspace,
   findSessionPath,
   listSessions,
@@ -156,6 +166,7 @@ export class PiHostService {
     { fingerprint: string; promise: Promise<OpenResult> }
   >();
   private closing = false;
+  private recovering: Promise<RecoveryReport> | undefined;
   // Journal updates for one request are serialized so submit and cancel cannot
   // race the atomic file replacement.
   private readonly journalTails = new Map<string, Promise<void>>();
@@ -644,6 +655,10 @@ export class PiHostService {
       }
 
       const before = await runtime.entries();
+      const baselineEntryId = before.entries.at(-1)?.id;
+      if (baselineEntryId) {
+        await this.updateJournal(record, { baseline_entry_id: baselineEntryId });
+      }
       const settleBaseline = runtime.settlementCount();
       this.attemptSettleBaselines.set(sessionId, settleBaseline);
       const settledPromise = runtime.waitForSettled(60_000, settleBaseline);
@@ -863,10 +878,149 @@ export class PiHostService {
     return (await this.journal.lookup(peer, sessionId, requestId)) ?? null;
   }
 
-  async recover(): Promise<void> {
-    // A full journal scan is intentionally left to the Gateway/Core recovery
-    // path. The adapter never resubmits an accepted prompt; it surfaces the
-    // stored outcome_unknown state through lookup.
+  async recover(replay?: ReplaySink): Promise<RecoveryReport> {
+    if (this.recovering) return this.recovering;
+    const sink = replay ?? new LocalReplayLog(join(this.config.stateDir, 'replay'));
+    const work = this.recoverInner(sink);
+    this.recovering = work;
+    try {
+      return await work;
+    } finally {
+      this.recovering = undefined;
+    }
+  }
+
+  private async recoverInner(sink: ReplaySink): Promise<RecoveryReport> {
+    const report = emptyRecoveryReport();
+    const records = await this.journal.list();
+    report.scanned = records.length;
+    for (const record of records) {
+      const entry: RecoveryRecord = {
+        request_id: record.request_id,
+        requester: record.requester,
+        session_id: record.session_id,
+        ...(record.attempt_id ? { attempt_id: record.attempt_id } : {}),
+        previous_state: record.state,
+        state: record.state,
+        receipt: 'skipped',
+        replayed_ingress_ids: [],
+        duplicated_ingress_ids: []
+      };
+      try {
+        if (record.attempt_id && this.activeAttempts.get(record.session_id) === record.attempt_id) {
+          entry.receipt = 'active';
+          entry.note = 'attempt is still active in this process';
+          report.records.push(entry);
+          continue;
+        }
+        await this.replayOutbox(record, sink, entry, report);
+        if (isTerminalRequestState(record.state)) {
+          report.terminal_skipped += 1;
+          report.records.push(entry);
+          continue;
+        }
+        const inspection = await this.inspectJournalRecord(record);
+        entry.receipt = inspection.receipt;
+        if (inspection.note) entry.note = inspection.note;
+        const target = mapOutcome(inspection.outcome ?? 'outcome_unknown');
+        const updated = await this.updateJournal(record, { state: target });
+        entry.state = updated.state;
+        if (updated.state === target) {
+          if (record.attempt_id) {
+            await this.outbox.markTerminal(record.attempt_id, target as OutboxTerminal);
+          }
+        } else {
+          entry.note = 'journal state changed during recovery; terminal state kept';
+        }
+        if (inspection.outcome) entry.outcome = inspection.outcome;
+        report.resolved += 1;
+        if (updated.state === 'outcome_unknown') report.outcome_unknown += 1;
+      } catch (error) {
+        entry.note = error instanceof Error ? error.message : 'recovery failed';
+      }
+      report.records.push(entry);
+    }
+    return report;
+  }
+
+  /**
+   * Deliver staged outbox events to an idempotent sink and advance the outbox.
+   * A failed delivery keeps the pending event for the next recovery pass.
+   */
+  private async replayOutbox(
+    record: RequestRecord,
+    sink: ReplaySink,
+    entry: RecoveryRecord,
+    report: RecoveryReport
+  ): Promise<void> {
+    if (!record.attempt_id) return;
+    for (let guard = 0; guard < 128; guard += 1) {
+      const outbox = await this.outbox.load(record.attempt_id);
+      const pending = outbox.pending;
+      if (!pending) return;
+      const replay: ReplayEntry = {
+        ingress_id: pending.ingress_id,
+        attempt_id: record.attempt_id,
+        request_id: record.request_id,
+        requester: record.requester,
+        session_id: record.session_id,
+        native_session_id: record.native_session_id,
+        event: pending.event,
+        ...(pending.detail ? { detail: pending.detail } : {}),
+        ...(pending.gap ? { gap: pending.gap } : {})
+      };
+      let disposition: 'delivered' | 'duplicated';
+      try {
+        disposition = await sink.replay(replay);
+      } catch {
+        report.replay_failures += 1;
+        entry.note = 'replay sink did not accept the pending ingress event';
+        return;
+      }
+      if (disposition === 'delivered') {
+        report.replayed += 1;
+        entry.replayed_ingress_ids.push(pending.ingress_id);
+      } else {
+        report.duplicated += 1;
+        entry.duplicated_ingress_ids.push(pending.ingress_id);
+      }
+      await this.outbox.acknowledge(record.attempt_id, pending);
+    }
+  }
+
+  private async inspectJournalRecord(record: RequestRecord): Promise<{
+    receipt: RecoveryRecord['receipt'];
+    outcome?: AttemptOutcome;
+    note?: string;
+  }> {
+    const binding = await this.loadBinding(record.session_id);
+    if (!binding) return { receipt: 'unavailable', note: 'session binding is missing' };
+    let file;
+    try {
+      file = await readSessionFile(binding.session_file);
+    } catch {
+      return { receipt: 'unavailable', note: 'native session file is unreadable' };
+    }
+    if (
+      file.header.id !== binding.native_session_id ||
+      binding.native_session_id !== record.native_session_id
+    ) {
+      return { receipt: 'unavailable', note: 'native session identity does not match the binding' };
+    }
+    if (!samePath(file.header.cwd, binding.workspace_path)) {
+      return { receipt: 'unavailable', note: 'native session moved outside its workspace' };
+    }
+    const inspection = inspectReceipt(
+      selectActiveBranch(file.entries),
+      record.prompt,
+      record.baseline_entry_id
+    );
+    if (inspection.receipt === 'absent') return { receipt: 'absent' };
+    if (!inspection.terminal) return { receipt: 'unsettled' };
+    return {
+      receipt: 'proven',
+      outcome: inspection.outcome ?? 'outcome_unknown'
+    };
   }
 
   private async releaseLease(sessionId: string): Promise<void> {

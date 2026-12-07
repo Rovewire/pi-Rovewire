@@ -203,6 +203,9 @@ export interface RequestRecord {
   state: 'accepted' | 'running' | 'completed' | 'failed' | 'cancelled' | 'outcome_unknown';
   task_id?: string;
   attempt_id?: string;
+  // Native entry ID that was the active leaf before the prompt was accepted.
+  // Local recovery narrows its receipt scan to entries after this position.
+  baseline_entry_id?: string;
   created_at: string;
   updated_at: string;
 }

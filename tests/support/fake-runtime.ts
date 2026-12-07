@@ -365,6 +365,20 @@ export function writableSyntheticEntries(): PiSessionEntry[] {
   );
 }
 
+export function appendLinked(
+  base: readonly PiSessionEntry[],
+  ...extra: readonly PiSessionEntry[]
+): PiSessionEntry[] {
+  const all = [...base];
+  let parent = all.at(-1)?.id ?? null;
+  for (const entry of extra) {
+    const linked = entry.parentId || !parent ? entry : { ...entry, parentId: parent };
+    all.push(linked);
+    parent = entry.id;
+  }
+  return all;
+}
+
 export function userEntry(id: string, text: string): PiSessionEntry {
   return {
     type: 'message',

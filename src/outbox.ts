@@ -61,15 +61,21 @@ export class Outbox {
     }
     state.position = pending.position;
     delete state.pending;
-    if (terminal) state.terminal = terminal;
+    // A recovered terminal outcome is sticky; a late writer must not replace it.
+    if (terminal && !state.terminal) state.terminal = terminal;
     await atomicWrite(this.path(attemptId), JSON.stringify(state));
     return state;
   }
 
-  async markTerminal(attemptId: string, terminal: NonNullable<OutboxState['terminal']>): Promise<void> {
+  async markTerminal(
+    attemptId: string,
+    terminal: NonNullable<OutboxState['terminal']>
+  ): Promise<OutboxState> {
     const state = await this.load(attemptId);
+    if (state.terminal) return state;
     state.terminal = terminal;
     await atomicWrite(this.path(attemptId), JSON.stringify(state));
+    return state;
   }
 
   nextPosition(state: OutboxState): number {

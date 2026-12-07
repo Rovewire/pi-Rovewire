@@ -143,6 +143,8 @@ test('outbox persists terminal state across instances', async (t) => {
   await outbox.reserve('attempt-marked');
   await outbox.markTerminal('attempt-marked', 'failed');
   assert.equal((await outbox.load('attempt-marked')).terminal, 'failed');
+  await outbox.markTerminal('attempt-marked', 'completed');
+  assert.equal((await outbox.load('attempt-marked')).terminal, 'failed');
   assert.equal((await new Outbox(root).load('attempt-marked')).terminal, 'failed');
 
   await outbox.reserve('attempt-acked');

@@ -20,6 +20,16 @@ export { projectSession, projectLive, terminalOutcome } from './projection.js';
 export { Outbox } from './outbox.js';
 export { RequestJournal } from './journal.js';
 export { SessionLease } from './lease.js';
+export { LocalReplayLog, inspectReceipt, isTerminalRequestState } from './recovery.js';
+export type {
+  ReceiptInspection,
+  ReplayDisposition,
+  ReplayEntry,
+  ReplaySink,
+  RecoveryReceipt,
+  RecoveryRecord,
+  RecoveryReport
+} from './recovery.js';
 export { RpcPiRuntime } from './pi/runtime.js';
 export type { PiRuntime, RuntimeFactory, OpenRuntimeOptions } from './pi/runtime.js';
 export { PiRpcProcess, buildArgs } from './pi/rpc.js';

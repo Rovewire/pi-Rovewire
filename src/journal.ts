@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import type { Dirent } from 'node:fs';
+import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { canonicalJson } from './canonical.js';
 import { HostError } from './errors.js';
@@ -115,6 +117,52 @@ export class RequestJournal {
       if (error instanceof SyntaxError) return undefined;
       throw error;
     }
+  }
+
+  async list(): Promise<RequestRecord[]> {
+    let groups: Dirent[];
+    try {
+      groups = await readdir(this.root, { withFileTypes: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw error;
+    }
+    const records: RequestRecord[] = [];
+    for (const group of groups) {
+      if (!group.isDirectory()) continue;
+      const dir = join(this.root, group.name);
+      let names: string[];
+      try {
+        names = await readdir(dir);
+      } catch {
+        continue;
+      }
+      for (const name of names) {
+        if (!name.endsWith('.json')) continue;
+        let record: RequestRecord | undefined;
+        try {
+          record = await readJsonSettled<RequestRecord>(join(dir, name));
+        } catch {
+          // A torn record was already surfaced by begin(); recovery cannot
+          // reconstruct which request it belonged to.
+          continue;
+        }
+        if (
+          record &&
+          typeof record.request_id === 'string' &&
+          typeof record.requester === 'string' &&
+          typeof record.session_id === 'string' &&
+          typeof record.state === 'string'
+        ) {
+          records.push(record);
+        }
+      }
+    }
+    return records.sort(
+      (left, right) =>
+        left.created_at.localeCompare(right.created_at) ||
+        left.request_id.localeCompare(right.request_id)
+    );
   }
 
   async remove(requester: string, sessionId: string, requestId: string): Promise<void> {
