@@ -17,8 +17,8 @@ file contains only sanitized identifiers and assertions.
 | --- | --- |
 | `npm run typecheck` | exit 0 |
 | `npm run build` | exit 0 |
-| `npm test` | 83 tests: 81 pass, 2 opt-in real tests skipped, 0 fail |
-| `PI_ROVEWIRE_REAL=1 npm test` | 83 tests: 83 pass, 0 skipped, 0 fail |
+| `npm test` | 92 tests: 89 pass, 3 opt-in real tests skipped, 0 fail |
+| `PI_ROVEWIRE_REAL=1 npm test` | 92 tests: 92 pass, 0 skipped, 0 fail |
 
 ## Local recovery reconciliation (fake runtime)
 
