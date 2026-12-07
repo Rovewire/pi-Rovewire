@@ -332,6 +332,14 @@ test(
 
     // Restart: rebind the same native session and re-read the same history.
     host = new PiHostService(config);
+    const recovery = await host.recover();
+    assert.equal(recovery.resolved, 0, `recovery changed terminal requests: ${JSON.stringify(recovery.records)}`);
+    assert.equal(recovery.replayed, 0, 'recovery replayed an already acknowledged event');
+    assert.equal(
+      recovery.records.every((record) => record.state !== 'running' && record.state !== 'accepted'),
+      true,
+      'recovery left a terminal request non-terminal'
+    );
     const reopenedCatalog = await host.catalog('desktop');
     assert.ok(reopenedCatalog.sessions.some((entry) => entry.native_session_id === SESSION_ID));
     const reopened = await host.open('desktop', {
