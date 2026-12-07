@@ -20,7 +20,8 @@ proposal; it does not implement the proposed wire capability.
 | `src/host.ts` | Core orchestration. Implements all host operations, workspace/peer authorization, session bindings, runtime lifecycle, live buffers, detail storage, and outcome mapping. | `stateDir` plus Pi runtime |
 | `src/lease.ts` | Advisory per-session exclusive lease. Published atomically through an exclusive hard link or exclusive create; records owner, PID, attestation, and timestamps. Allows takeover only when the owner matches or the recorded PID is gone; a stale heartbeat with a live PID stays busy. | `stateDir/leases/<sha256(session_id)>.json` |
 | `src/journal.ts` | Durable request journal keyed by requester, session, and request ID. Creates the record with an exclusive `wx` open, so concurrent duplicates observe the winner instead of executing twice. Stores a canonical fingerprint and rejects the same request ID with a different fingerprint. | `stateDir/requests/.../<sha256(request_id)>.json` |
-| `src/outbox.ts` | Per-attempt outbox primitive. Reserves an attempt, stages one pending event, acknowledges it by matching ingress ID, and stores a terminal outcome. Ingress IDs are `<attempt_id>/<position>`. | `stateDir/outbox/<attempt_id>.json` |
+| `src/outbox.ts` | Per-attempt outbox primitive. Reserves an attempt, stages one pending event, acknowledges it by matching ingress ID, and stores a terminal outcome. Ingress IDs are `<attempt_id>/<position>`. Terminal outcomes are sticky. | `stateDir/outbox/<attempt_id>.json` |
+| `src/recovery.ts` | Adapter-local recovery primitives: journal state classification, read-only receipt inspection from persisted native entries, an idempotent replay sink interface, and the default local replay log keyed by ingress ID. | `stateDir/replay/` through the default sink |
 | `src/projection.ts` | Converts Pi session entries into `ProjectedEvent`s and Pi RPC records into ephemeral `LiveEvent`s. Pairs tool calls and results by ID, bounds text, SHA-256-addresses tool details, reports adaptation gaps, and maps terminal evidence. | Reads in-memory entries only |
 | `src/profile.ts` | Validates `rovewire.agent-profile.v1`: workspace match, model shape, thinking level allowlist, tool list, MCP disabled, approval `never`, streaming `final_only`, and extensions disabled by default. Returns a canonical digest. | — |
 | `src/pi/rpc.ts` | Spawns `pi --mode rpc`, parses LF-delimited JSON, correlates command responses by ID, exposes typed `get_state`, `get_entries`, `prompt`, `abort`, `switch_session`, and `set_session_name`, and waits for `agent_settled`. Applies isolation flags by default. | Pi child process |
@@ -59,6 +60,14 @@ proposal; it does not implement the proposed wire capability.
 7. **detail** validates `sha256/<hex>`, loads the local detail record, checks
    that the peer can read the owning session, and re-verifies the content digest.
 8. **lookup** checks the binding and returns the journal record, or no record.
+9. **recover** lists the journal, skips attempts active in this process, replays
+   any staged outbox event through an idempotent sink, and skips requests that
+   are already terminal. For a non-terminal request it loads the binding,
+   re-reads the native session file read-only, and looks for an exact user entry
+   matching the journal prompt after the recorded baseline entry. A terminal
+   assistant entry derives the outcome; absent, unreadable, or unsettled
+   evidence becomes `outcome_unknown`. The journal update is sticky at terminal
+   states, and no Pi runtime is opened and no prompt is sent.
 
 ## Durable state under `stateDir`
 
@@ -68,6 +77,7 @@ proposal; it does not implement the proposed wire capability.
 | `leases/<sha256(session_id)>.json` | Owner, PID, attestation, acquired/heartbeat timestamps. | Operational metadata |
 | `requests/<sha256(peer + session_id)>/<sha256(request_id)>.json` | Full prompt, fingerprint, state, task/attempt IDs. | **Prompt text is plaintext** |
 | `outbox/<attempt_id>.json` | Attempt reservation, last acknowledged position, pending event, terminal outcome. | Event content and tool summaries |
+| `replay/<sha256(ingress_id)>.json` | Default local replay sink: one delivered staged event per ingress ID. | Event content and tool details |
 | `details/<sha256>.json` | Raw `{arguments, result}` tool detail. | **Raw tool arguments and results** |
 
 The adapter also launches Pi with an explicit agent directory and session
@@ -93,11 +103,28 @@ directory. It does not write into Pi's global configuration.
 
 ### Recovery and execution
 
-- `PiHostService.recover()` is a stub. There is no journal scan, outbox replay
-  driver, or crash reconciliation on startup. `Outbox.ensure()` exists but is not
-  called by the service; the service stages and acknowledges outbox entries only
-  during a live submit. Restart replay belongs to the Gateway/Core driver once
-  the host-session wire capability is reviewed.
+- `PiHostService.recover()` is implemented as an adapter-local startup scan. It
+  reads the journal, binding, native session file, and outbox; it replays staged
+  events through an idempotent sink; and it skips requests that are already
+  terminal. Recovery is operator-triggered: the service does not call it
+  automatically in its constructor. There is no periodic reconciliation.
+- Recovery proves a receipt only when the active native branch holds a user entry
+  whose text exactly equals the journal prompt after the recorded baseline entry.
+  An older record without `baseline_entry_id` scans the whole branch and accepts
+  the most recent exact match. If Pi normalized, truncated, or replaced the
+  prompt, or if compaction removed both the baseline and the entry, recovery
+  conservatively reports `outcome_unknown` instead of guessing.
+- Recovery derives a terminal outcome only when `inferSettled` accepts the entries
+  after that user entry. A proven receipt without terminal evidence is also
+  `outcome_unknown`; it is never treated as retryable.
+- The default `LocalReplayLog` delivers each ingress ID at most once through an
+  exclusive marker under `stateDir/replay`. A future Gateway/Core driver can
+  pass its own `ReplaySink` to `recover()`, but no such consumer exists and no
+  wire capability is implemented. Without a consumer, replay means a durable
+  local file, not delivery to a remote peer.
+- Journal terminal states and outbox terminal outcomes are sticky. A late writer
+  cannot replace them, and recovery leaves an already terminal request unchanged
+  while still replaying any staged outbox event.
 - A crashed Pi child is dropped from the runtime map through its exit hook, so
   the next `submit` spawns a fresh process and re-reads the durable session file.
 - A duplicate `submit` with the same request ID returns the stored journal state
@@ -225,12 +252,16 @@ directory. It does not write into Pi's global configuration.
 ### Test coverage
 
 - Covered: persistence (outbox, journal, lease), projection, profile validation,
-  host behaviour with a fake runtime, read-vs-write grants, revocation,
-  concurrent-create fingerprints, crashed-runtime replacement, isolation flags,
-  live-delta draining, the loopback server/client transport, and two opt-in real
-  Pi tests (runtime-level and host-level).
-- Not covered: server restart with a live client, Gateway/DSH integration,
-  journal/outbox replay on adapter restart, and macOS execution.
+  host behaviour with a fake runtime, read-vs-write grants, revocation, unpaired
+  and disabled peers, concurrent-create fingerprints, crashed-runtime replacement,
+  isolation flags, live-delta draining, transient live events before settlement,
+  busy double-write rejection, cancellation evidence and post-restart
+  unsupportedness, private-content exclusion, the loopback server/client
+  transport, adapter recovery (completed restart, lost acknowledgement replay,
+  crash before receipt), and two opt-in real Pi tests (runtime-level and
+  host-level, including recovery on host restart).
+- Not covered: server restart with a live client, Gateway/DSH integration, a
+  Gateway/Core consumer of the replay hook, and macOS execution.
 - The real Pi tests use an isolated temp workspace, agent dir, session dir, a
   mock OpenAI provider, `--offline`, and the isolation flags. They are skipped
   unless `PI_ROVEWIRE_REAL=1`.

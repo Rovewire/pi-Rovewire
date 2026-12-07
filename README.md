@@ -28,6 +28,13 @@ loopback protocol:
 | `detail` | Reads a SHA-256 addressed tool detail, authorizes an owning session the peer can read, and re-verifies its digest. `read`/`submit` return only `detail_ref`, never inline raw tool data. |
 | `lookup` | Returns the stored request-journal record without re-executing the prompt. |
 
+`recover()` is a library-only startup hook, not a loopback operation. It scans the
+durable journal, outbox, and bindings; proves prompt receipt by re-reading the
+native session file; derives a terminal state from persisted entries; marks
+unproven or unsettled requests `outcome_unknown`; and replays staged outbox
+events to an idempotent local sink keyed by ingress ID. It never spawns Pi to
+re-execute a prompt. See [Security boundaries](#security-boundaries).
+
 Implementation coverage in this tree:
 
 - `tests/persistence.test.ts` — outbox, request journal, and session lease.
@@ -35,6 +42,7 @@ Implementation coverage in this tree:
 - `tests/profile.test.ts` — profile validation and capability rejection.
 - `tests/host.test.ts` — service behaviour against a fake Pi runtime.
 - `tests/contract.test.ts` — loopback server/client round-trips, token checks, loopback-only binding, and authorization.
+- `tests/recovery.test.ts` — adapter restart, lost outbox acknowledgement, crash-before-receipt, native-session reopen, and private-content recovery.
 - `tests/real-pi.test.ts` — opt-in real Pi runtime integration (skipped unless `PI_ROVEWIRE_REAL=1`).
 - `tests/real-host.test.ts` — opt-in real Pi host end-to-end: discovery, binding, history import, serial submits, tool projection, busy rejection, cancellation, and restart (skipped unless `PI_ROVEWIRE_REAL=1`).
 
@@ -197,18 +205,26 @@ model.
   published at an earlier position.
 - **Uncertain outcomes are not retried.** If a prompt may have reached Pi but
   completion cannot be proven, the request is stored as `outcome_unknown` and is
-  never automatically resubmitted. `recover()` is currently a stub: it neither
-  scans the journal nor replays the outbox on adapter restart. That restart
-  replay must be implemented by the Gateway/Core driver once the host-session
-  wire capability is reviewed; this adapter only stages and acknowledges outbox
-  entries.
+  never automatically resubmitted; a later `submit` with the same request ID
+  returns that stored state. `recover()` is an adapter-local startup scan: it
+  reads the journal, outbox, and bindings, reopens the native session files
+  read-only, and proves a receipt only from an exact persisted user entry after
+  the recorded baseline. A proven terminal entry updates the journal (terminal
+  states are sticky); missing or unsettled evidence becomes `outcome_unknown`.
+  Staged outbox events are replayed through an idempotent sink keyed by ingress
+  ID, and the local replay log ensures a crash between delivery and
+  acknowledgement cannot deliver the same ID twice. Recovery never calls
+  `prompt` and never resubmits. The hook and sink in `src/recovery.ts` are
+  adapter-local scaffolding; there is no Gateway/Core consumer and no wire
+  contract.
 - **Cancellation scope.** `cancel` needs the Pi runtime held by the current
   service process and matching journal evidence. After a restart, or without
   `agent_settled.aborted`, it returns `unsupported_capability` or
   `outcome_unknown` instead of claiming success.
 - **Sensitive local state.** The journal stores the full prompt in plain text;
-  the detail store holds raw tool arguments and results (up to 1 MiB per detail).
-  Bindings and session IDs are also stored. Apply host filesystem permissions.
+  the detail store holds raw tool arguments and results (up to 1 MiB per detail);
+  the local replay log stores staged events with their details. Bindings and
+  session IDs are also stored. Apply host filesystem permissions.
 - **Size limits.** Local requests are limited to 256 KiB, responses to 8 MiB,
   prompts to 64 KiB, event text and details to 1 MiB. Event text over the limit
   is truncated and reported as a gap; oversized tool details are dropped and
