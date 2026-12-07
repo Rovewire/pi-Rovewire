@@ -12,12 +12,17 @@ import {
   FakeRuntime,
   FakeRuntimeFactory,
   PRIVATE_MARKER,
+  appendLinked,
+  assistantEntry,
   createTestEnvironment,
   detectPiPackageEntry,
   readDetailFiles,
   syntheticEntries,
+  toolResultEntry,
   turnEntries,
+  userEntry,
   writableSyntheticEntries,
+  writeSessionFixture,
   type TestEnvironment
 } from './support/fake-runtime.js';
 
@@ -459,6 +464,13 @@ test('concurrent submits share one runtime and reject a second attempt as busy',
     hostError('busy')
   );
   assert.equal(factory.calls.length, 1);
+  assert.equal(factory.promptCount, 1);
+  assert.equal(
+    factory.lastRuntime?.entryList.filter(
+      (entry) => entry.message?.role === 'user' && entry.message.content === 'first prompt'
+    ).length,
+    1
+  );
 
   factory.lastRuntime?.settle({ type: 'agent_settled', aborted: false });
   const result = await first;
@@ -848,3 +860,275 @@ test('read paginates full history with stable cursors', { skip: needsPi }, async
   assert.deepEqual(positions, expected);
   assert.equal(cursor, expected.at(-1));
 });
+
+test(
+  'slow turns expose transient live events before one durable settlement',
+  { skip: needsPi },
+  async (t) => {
+    const env = await createTestEnvironment();
+    let releaseSettlement!: () => void;
+    let partialReady!: () => void;
+    const settlementGate = new Promise<void>((resolve) => {
+      releaseSettlement = resolve;
+    });
+    const partial = new Promise<void>((resolve) => {
+      partialReady = resolve;
+    });
+    const factory = new FakeRuntimeFactory({
+      sessionId: env.sessionId,
+      entries: writableSyntheticEntries(),
+      onPrompt: async (message, runtime) => {
+        runtime.emit({
+          type: 'message_update',
+          assistantMessageEvent: { type: 'text_delta', delta: 'LIVE_TRANSIENT_TEXT' }
+        });
+        runtime.emit({
+          type: 'tool_execution_start',
+          toolCallId: 'live-tool-1',
+          toolName: 'read'
+        });
+        runtime.append(
+          userEntry('live-user-1', message),
+          assistantEntry(
+            'live-assistant-1',
+            [{ type: 'toolCall', id: 'live-tool-1', name: 'read', arguments: { path: 'live.txt' } }],
+            'toolUse'
+          )
+        );
+        partialReady();
+        await settlementGate;
+        runtime.append(
+          toolResultEntry('live-tool-result-1', 'live-tool-1', 'read', 'live tool body'),
+          assistantEntry('live-final-1', 'durable final answer', 'stop')
+        );
+        runtime.settle({ type: 'agent_settled', aborted: false });
+      }
+    });
+    const host = hostFor(env, factory);
+    t.after(async () => {
+      await host.close();
+      await rm(env.root, { recursive: true, force: true });
+    });
+
+    const { sessionId } = await openSession(host, env, 'alice', 'write');
+    const pending = host.submit('alice', sessionId, 'live-slow-1', 'stream this turn', undefined);
+    await partial;
+    const liveRead = await host.read('alice', sessionId, 0, 128);
+    assert.ok(liveRead.busy);
+    assert.ok(liveRead.live.some((event) => event.type === 'message_delta' && event.text === 'LIVE_TRANSIENT_TEXT'));
+    assert.ok(
+      liveRead.live.some(
+        (event) => event.type === 'tool_started' && event.tool_call_id === 'live-tool-1'
+      )
+    );
+    assert.equal(JSON.stringify(liveRead.events).includes('LIVE_TRANSIENT_TEXT'), false);
+    assert.equal(
+      liveRead.events.some(
+        (entry) => entry.event.type === 'tool_call' && entry.event.tool_call_id === 'live-tool-1'
+      ),
+      false
+    );
+    const cursor = liveRead.next_cursor;
+    releaseSettlement();
+    const result = await pending;
+    assert.equal(result.state, 'completed');
+    assert.equal(
+      result.events.filter(
+        (entry) => entry.event.type === 'agent_output' && entry.event.text === 'durable final answer'
+      ).length,
+      1
+    );
+    assert.equal(
+      result.events.filter(
+        (entry) => entry.event.type === 'tool_call' && entry.event.tool_call_id === 'live-tool-1'
+      ).length,
+      1
+    );
+
+    const settledRead = await host.read('alice', sessionId, cursor, 128);
+    assert.deepEqual(settledRead.live, []);
+    assert.equal(
+      settledRead.events.filter(
+        (entry) => entry.event.type === 'agent_output' && entry.event.text === 'durable final answer'
+      ).length,
+      1
+    );
+    assert.equal(
+      settledRead.events.filter(
+        (entry) => entry.event.type === 'tool_call' && entry.event.tool_call_id === 'live-tool-1'
+      ).length,
+      1
+    );
+
+    // Reconnect with a fresh adapter and the persisted native history: the
+    // transient fragments are gone and each terminal event appears once.
+    const runtime = factory.lastRuntime;
+    assert.ok(runtime);
+    await writeSessionFixture(env.sessionFile, env.sessionId, env.workspace, runtime.entryList);
+    await host.close();
+    const detached = new FakeRuntimeFactory({ sessionId: env.sessionId });
+    const reopened = hostFor(env, detached);
+    t.after(async () => {
+      await reopened.close();
+    });
+    await reopened.open('alice', {
+      workspace_id: 'ws-a',
+      native_session_id: env.sessionId,
+      mode: 'read'
+    });
+    const history = await reopened.read('alice', sessionId, 0, 256);
+    assert.deepEqual(history.live, []);
+    assert.equal(
+      history.events.filter(
+        (entry) => entry.event.type === 'agent_output' && entry.event.text === 'durable final answer'
+      ).length,
+      1
+    );
+    assert.equal(
+      history.events.filter(
+        (entry) => entry.event.type === 'tool_call' && entry.event.tool_call_id === 'live-tool-1'
+      ).length,
+      1
+    );
+    assert.equal(JSON.stringify(history.events).includes('LIVE_TRANSIENT_TEXT'), false);
+    assert.equal(detached.calls.length, 0);
+    assert.equal(detached.promptCount, 0);
+  }
+);
+
+test('cancellation after an adapter restart is explicitly unsupported', { skip: needsPi }, async (t) => {
+  const env = await createTestEnvironment();
+  const factory = new FakeRuntimeFactory({
+    sessionId: env.sessionId,
+    entries: writableSyntheticEntries(),
+    onPrompt: (message, runtime) => {
+      runtime.append(...turnEntries(1, message));
+      runtime.settle({ type: 'agent_settled', aborted: false });
+    }
+  });
+  const first = hostFor(env, factory);
+  const { sessionId } = await openSession(first, env, 'alice', 'write');
+  const submitted = await first.submit('alice', sessionId, 'cancel-restart', 'finish first', undefined);
+  await first.close();
+
+  const detached = new FakeRuntimeFactory({ sessionId: env.sessionId });
+  const second = hostFor(env, detached);
+  t.after(async () => {
+    await second.close();
+    await rm(env.root, { recursive: true, force: true });
+  });
+  await assert.rejects(
+    second.cancel('alice', sessionId, submitted.attempt_id, 'cancel-restart'),
+    hostError('unsupported_capability')
+  );
+  assert.equal(detached.calls.length, 0);
+  assert.equal(detached.promptCount, 0);
+});
+
+test('unpaired, read-only, and revoked peers execute zero turns', { skip: needsPi }, async (t) => {
+  const env = await createTestEnvironment();
+  const factory = new FakeRuntimeFactory({
+    sessionId: env.sessionId,
+    entries: writableSyntheticEntries(),
+    onPrompt: (message, runtime) => {
+      runtime.append(...turnEntries(1, message));
+      runtime.settle({ type: 'agent_settled', aborted: false });
+    }
+  });
+  const host = hostFor(env, factory);
+  t.after(async () => {
+    await host.close();
+    await rm(env.root, { recursive: true, force: true });
+  });
+  const { sessionId } = await openSession(host, env, 'alice', 'write');
+  const workspace = host.config.workspaces[0];
+  assert.ok(workspace);
+
+  // Bob may read but holds no execution grant.
+  workspace.read_peers = ['alice', 'bob'];
+  workspace.create_peers = ['alice'];
+  await assert.rejects(
+    host.submit('bob', sessionId, 'bob-turn', 'must not execute', undefined),
+    hostError('grant_denied')
+  );
+
+  // Carol is unpaired and cannot even see the workspace.
+  await assert.rejects(
+    host.submit('carol', sessionId, 'carol-turn', 'must not execute', undefined),
+    hostError('grant_denied')
+  );
+
+  // Revoking Alice disables the previously authorized peer.
+  workspace.read_peers = [];
+  workspace.create_peers = [];
+  assert.deepEqual((await host.catalog('alice')).workspaces, []);
+  await assert.rejects(
+    host.submit('alice', sessionId, 'revoked-turn', 'must not execute', undefined),
+    hostError('grant_denied')
+  );
+  assert.equal(factory.calls.length, 0);
+  assert.equal(factory.promptCount, 0);
+});
+
+test(
+  'private system, custom, and context content stays out of history, live, and detail',
+  { skip: needsPi },
+  async (t) => {
+    const env = await createTestEnvironment();
+    const entries = appendLinked(
+      writableSyntheticEntries(),
+      {
+        type: 'message',
+        id: 'private-system-host',
+        message: { role: 'system', content: `${PRIVATE_MARKER} host system instruction` }
+      },
+      {
+        type: 'custom',
+        id: 'private-custom-host',
+        customType: 'private_state',
+        display: false,
+        data: { private: PRIVATE_MARKER }
+      },
+      {
+        type: 'custom_message',
+        id: 'private-custom-message-host',
+        customType: 'private_message',
+        display: false,
+        content: `${PRIVATE_MARKER} private custom message`
+      },
+      {
+        type: 'context_edit',
+        id: 'private-context-host',
+        targetId: 'entry-user-1',
+        replacement: { content: `${PRIVATE_MARKER} rewritten context` }
+      }
+    );
+    await writeSessionFixture(env.sessionFile, env.sessionId, env.workspace, entries);
+    const factory = new FakeRuntimeFactory({ sessionId: env.sessionId });
+    const host = hostFor(env, factory);
+    t.after(async () => {
+      await host.close();
+      await rm(env.root, { recursive: true, force: true });
+    });
+    const { sessionId } = await openSession(host, env);
+    const read = await host.read('alice', sessionId, 0, 128);
+    assert.equal(
+      JSON.stringify({ events: read.events, live: read.live, gaps: read.gaps }).includes(PRIVATE_MARKER),
+      false
+    );
+    assert.ok(
+      read.events.some(
+        (entry) => entry.event.type === 'host_event' && entry.event.event === 'pi.context_edit.v1'
+      )
+    );
+    const tool = read.events.find((entry) => entry.event.type === 'tool_call');
+    assert.ok(tool);
+    if (!tool || tool.event.type !== 'tool_call') throw new Error('missing tool event');
+    const detail = await host.detail('alice', tool.event.detail_ref as string);
+    assert.equal(detail.content.includes(PRIVATE_MARKER), false);
+    const files = await readDetailFiles(env.stateDir);
+    assert.equal(files.some((content) => content.includes(PRIVATE_MARKER)), false);
+    assert.equal(factory.calls.length, 0);
+    assert.equal(factory.promptCount, 0);
+  }
+);
