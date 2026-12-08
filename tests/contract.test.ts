@@ -691,12 +691,43 @@ test('live frames are ephemeral and never enter the durable read', { skip: needs
   assert.deepEqual(sortedKeys(live), ['frames', 'has_more', 'next_live_checkpoint']);
   assert.equal(live.has_more, false);
   assert.equal(typeof live.next_live_checkpoint, 'string');
+  assert.ok(live.frames.length >= 2);
+  const allowedFrameKeys = new Set([
+    'kind',
+    'attempt_id',
+    'tool_call_id',
+    'native_checkpoint',
+    'transient',
+    'text',
+    'status',
+    'outcome'
+  ]);
+  // Every frame field is pinned: the Gateway deserializes native_checkpoint as an
+  // opaque string and transient as a bool, so a numeric checkpoint breaks live.
+  for (const frame of live.frames) {
+    for (const key of Object.keys(frame)) {
+      assert.equal(allowedFrameKeys.has(key), true, `unexpected frame field ${key}`);
+    }
+    assert.equal(typeof frame.kind, 'string');
+    assert.equal(typeof frame.attempt_id, 'string');
+    assert.equal(frame.transient, true);
+    assert.equal(typeof frame.native_checkpoint, 'string');
+    assert.equal(Number.isInteger(decodeCheckpoint(frame.native_checkpoint)), true);
+    if (frame.tool_call_id !== undefined) assert.equal(typeof frame.tool_call_id, 'string');
+    if (frame.text !== undefined) assert.equal(typeof frame.text, 'string');
+    if (frame.status !== undefined) assert.equal(typeof frame.status, 'string');
+    if (frame.outcome !== undefined) assert.equal(typeof frame.outcome, 'string');
+  }
+  // Frame checkpoints are strictly increasing opaque strings ending at the token.
+  const decoded = live.frames.map((frame) => decodeCheckpoint(frame.native_checkpoint) as number);
+  assert.deepEqual(decoded, [...decoded].sort((left, right) => left - right));
+  assert.equal(new Set(decoded).size, decoded.length);
+  assert.equal(decodeCheckpoint(live.next_live_checkpoint as string), decoded.at(-1));
+
   const text = live.frames.find((frame) => frame.kind === 'text_delta');
   assert.ok(text);
   assert.equal(text.transient, true);
   assert.equal(text.text, 'EPHEMERAL_DELTA');
-  assert.equal(typeof text.native_checkpoint, 'number');
-  assert.equal(typeof text.attempt_id, 'string');
   const toolStart = live.frames.find((frame) => frame.kind === 'tool_started');
   assert.ok(toolStart);
   assert.equal(toolStart.tool_call_id, 'live-tool-call');
@@ -710,4 +741,111 @@ test('live frames are ephemeral and never enter the durable read', { skip: needs
   // as durable history.
   const past = await alice.live(created.binding_id, encodeCheckpoint(999999));
   assert.deepEqual(past.frames, []);
+});
+test('a live resume cycle delivers each ephemeral frame exactly once', { skip: needsPi }, async (t) => {
+  const env = await createTestEnvironment();
+  const factory = new FakeRuntimeFactory({ sessionId: env.sessionId, entries: [] });
+  const { host, server, port } = await startContract(env, factory);
+  t.after(async () => {
+    await server.close();
+    await host.close();
+    await rm(env.root, { recursive: true, force: true });
+  });
+
+  const alice = new PiHostClient({ port, token: TOKEN, peer: 'alice' });
+  const created = await alice.create({
+    op: 'create',
+    workspace_id: 'ws-a',
+    request_id: 'live-resume-create',
+    profile_json: JSON.stringify({
+      schema: 'rovewire.agent-profile.v1',
+      workspace_id: 'ws-a',
+      approval_policy: 'never',
+      streaming: 'final_only',
+      mcp: 'disabled'
+    })
+  });
+
+  const runtime = factory.lastRuntime;
+  assert.ok(runtime);
+  const expected = ['DELTA_0', 'DELTA_1', 'DELTA_2', 'DELTA_3', 'DELTA_4'];
+  for (const delta of expected) {
+    runtime.emit({
+      type: 'message_update',
+      assistantMessageEvent: { type: 'text_delta', delta }
+    });
+  }
+
+  const seen: string[] = [];
+  let checkpoint: string | undefined;
+  let batches = 0;
+  for (let guard = 0; guard < 10; guard += 1) {
+    const batch = await alice.live(created.binding_id, checkpoint, 2);
+    batches += 1;
+    for (const frame of batch.frames) {
+      assert.equal(frame.transient, true);
+      assert.equal(typeof frame.native_checkpoint, 'string');
+      if (frame.text !== undefined) seen.push(frame.text);
+    }
+    if (batch.next_live_checkpoint !== undefined) {
+      assert.equal(typeof batch.next_live_checkpoint, 'string');
+    }
+    if (!batch.has_more) break;
+    checkpoint = batch.next_live_checkpoint;
+    assert.equal(typeof checkpoint, 'string', 'has_more requires a resume checkpoint');
+  }
+
+  assert.deepEqual(seen, expected);
+  assert.equal(new Set(seen).size, seen.length, 'each ephemeral frame must be delivered once');
+  assert.ok(batches >= 2, 'the cycle must span more than one live page');
+});
+
+test('catalog pins the session timestamp and workspace access shapes', { skip: needsPi }, async (t) => {
+  const env = await createTestEnvironment();
+  const factory = new FakeRuntimeFactory({ sessionId: env.sessionId });
+  const { host, server, port } = await startContract(env, factory);
+  t.after(async () => {
+    await server.close();
+    await host.close();
+    await rm(env.root, { recursive: true, force: true });
+  });
+
+  const alice = new PiHostClient({ port, token: TOKEN, peer: 'alice' });
+  const catalog = await alice.catalog();
+  assert.equal(catalog.workspaces.length, 1);
+  const workspace = catalog.workspaces[0];
+  assert.ok(workspace);
+  assert.deepEqual(sortedKeys(workspace), [
+    'can_continue',
+    'can_create',
+    'can_read',
+    'title',
+    'workspace_id'
+  ]);
+  assert.equal(typeof workspace.can_read, 'boolean');
+  assert.equal(typeof workspace.can_continue, 'boolean');
+  assert.equal(typeof workspace.can_create, 'boolean');
+
+  assert.equal(catalog.sessions.length, 1);
+  const session = catalog.sessions[0];
+  assert.ok(session);
+  assert.deepEqual(sortedKeys(session), [
+    'busy',
+    'created_at',
+    'message_count',
+    'modified_at',
+    'native_session_id',
+    'title',
+    'workspace_id'
+  ]);
+  // The adapter emits ISO-8601 timestamp strings (not epoch numbers), matching the
+  // Gateway's `String` fields on HostCatalogSession.
+  assert.equal(typeof session.created_at, 'string');
+  assert.equal(typeof session.modified_at, 'string');
+  assert.equal(Number.isNaN(Date.parse(session.created_at)), false);
+  assert.equal(new Date(session.created_at).toISOString(), session.created_at);
+  assert.equal(Number.isNaN(Date.parse(session.modified_at)), false);
+  assert.equal(new Date(session.modified_at).toISOString(), session.modified_at);
+  assert.equal(typeof session.message_count, 'number');
+  assert.equal(typeof session.busy, 'boolean');
 });

@@ -688,14 +688,18 @@ export class PiHostService {
     const limit = Math.min(256, Math.max(1, Math.trunc(maxFrames || 64)));
     const page = readable.slice(0, limit);
     const frames: HostLiveFrame[] = [];
+    // The numeric sequence is adapter-internal; the wire carries only the opaque
+    // encoded checkpoint on both each frame and the resume token.
+    let lastCheckpoint = after;
     for (const frame of page) {
       const kind = liveKind(frame.event);
       if (!kind) continue;
+      lastCheckpoint = frame.checkpoint;
       frames.push({
         kind,
         attempt_id: frame.attempt_id,
         ...(frame.event.tool_call_id ? { tool_call_id: frame.event.tool_call_id } : {}),
-        native_checkpoint: frame.checkpoint,
+        native_checkpoint: encodeCheckpoint(frame.checkpoint),
         transient: true,
         ...(frame.event.text !== undefined ? { text: frame.event.text } : {}),
         ...(frame.event.status ? { status: frame.event.status } : {}),
@@ -705,7 +709,7 @@ export class PiHostService {
     return {
       frames,
       ...(frames.length > 0
-        ? { next_live_checkpoint: encodeCheckpoint(frames.at(-1)?.native_checkpoint ?? after) }
+        ? { next_live_checkpoint: encodeCheckpoint(lastCheckpoint) }
         : {}),
       has_more: page.length < readable.length
     };

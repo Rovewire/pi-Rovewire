@@ -82,7 +82,8 @@ export interface HostLiveFrame {
   kind: string;
   attempt_id: string;
   tool_call_id?: string;
-  native_checkpoint: number;
+  // Opaque checkpoint string on the wire; the numeric sequence stays internal.
+  native_checkpoint: string;
   transient: true;
   text?: string;
   status?: string;

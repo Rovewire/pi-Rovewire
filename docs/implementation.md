@@ -113,7 +113,8 @@ directory. It does not write into Pi's global configuration.
   elapsed token is `stale_cursor` and a foreign token is `invalid_request`.
 - `live` returns ephemeral frames (`text_delta`, `thinking_delta`, tool and run
   kinds) that never enter the journal, the outbox, or a durable cursor.
-  `after_live_checkpoint` and `next_live_checkpoint` are opaque strings.
+  `after_live_checkpoint`, each frame's `native_checkpoint`, and
+  `next_live_checkpoint` are opaque strings.
 - `detail` returns `{reference, content, digest}`; the reader verifies the
   SHA-256 digest. Internal error codes collapse onto the frozen wire set,
   including `session_busy`, `stale_cursor`, and `outcome_unknown`.
