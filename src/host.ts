@@ -726,6 +726,12 @@ export class PiHostService {
     if (!prompt || Buffer.byteLength(prompt, 'utf8') > 64 * 1024) {
       throw new HostError('invalid_request', 'prompt is empty or too large');
     }
+    if (detectTypedInteraction(prompt)) {
+      throw new HostError(
+        'unsupported_capability',
+        'typed slash, @reference, or attachment input is unsupported; send plain prompt text'
+      );
+    }
     if (this.closing) {
       throw new HostError('gateway_unavailable', 'the adapter is shutting down');
     }
@@ -1647,6 +1653,17 @@ function mapOutcome(outcome: AttemptOutcome): RequestRecord['state'] {
     default:
       return 'outcome_unknown';
   }
+}
+
+function detectTypedInteraction(prompt: string): boolean {
+  const trimmed = prompt.trimStart();
+  // A typed interaction capability is out of scope for v1: unknown slash
+  // commands, @references, and attachments must never be smuggled in as prompt
+  // text. Ordinary prose that merely contains '@' is still a plain prompt.
+  if (/^\/[A-Za-z0-9][A-Za-z0-9_:-]*(\s|$)/.test(trimmed)) return true;
+  if (/^@[A-Za-z0-9_.:/-]+(\s|$)/.test(trimmed)) return true;
+  if (/\[attachment[:=]|<attachment\b|\[file:/i.test(prompt)) return true;
+  return false;
 }
 
 function liveKind(event: LiveEvent): string | undefined {

@@ -364,6 +364,185 @@ test('submit idempotency, conflict, and session_busy map over the wire', { skip:
   assert.equal(factory.promptCount, 2);
 });
 
+test('a live attempt makes a second submit session_busy without a second prompt', { skip: needsPi }, async (t) => {
+  const env = await createTestEnvironment();
+  const factory = new FakeRuntimeFactory({
+    sessionId: env.sessionId,
+    entries: writableSyntheticEntries(),
+    onPrompt: (message, runtime) => {
+      runtime.append(...turnEntries(1, message));
+      // Deliberately do not settle: the live attempt must block a second submit.
+    }
+  });
+  const { host, server, port } = await startContract(env, factory);
+  t.after(async () => {
+    await server.close();
+    await host.close();
+    await rm(env.root, { recursive: true, force: true });
+  });
+
+  const alice = new PiHostClient({ port, token: TOKEN, peer: 'alice' });
+  const opened = await alice.open({
+    op: 'open',
+    workspace_id: 'ws-a',
+    native_session_id: env.sessionId,
+    mode: 'continue'
+  });
+  const pending = alice.submit({
+    op: 'submit',
+    session_id: opened.binding_id,
+    request_id: 'busy-first',
+    prompt: 'slow first turn'
+  });
+  for (let attempt = 0; attempt < 3000 && factory.promptCount < 1; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+  assert.equal(factory.promptCount, 1);
+
+  await assert.rejects(
+    alice.submit({
+      op: 'submit',
+      session_id: opened.binding_id,
+      request_id: 'busy-second',
+      prompt: 'second turn must not run'
+    }),
+    hostError('session_busy')
+  );
+  assert.equal(factory.promptCount, 1);
+
+  factory.lastRuntime?.settle({ type: 'agent_settled', aborted: false });
+  const firstResult = await pending;
+  assert.equal(firstResult.state, 'completed');
+  assert.equal(factory.promptCount, 1);
+});
+
+test('import_after resume tokens validate binding, regression, and window', { skip: needsPi }, async (t) => {
+  const env = await createTestEnvironment();
+  const factory = new FakeRuntimeFactory({ sessionId: env.sessionId });
+  const { host, server, port } = await startContract(env, factory);
+  t.after(async () => {
+    await server.close();
+    await host.close();
+    await rm(env.root, { recursive: true, force: true });
+  });
+
+  const alice = new PiHostClient({ port, token: TOKEN, peer: 'alice' });
+  const opened = await alice.open({
+    op: 'open',
+    workspace_id: 'ws-a',
+    native_session_id: env.sessionId,
+    mode: 'read'
+  });
+  assert.equal(typeof opened.next_import_after, 'string');
+
+  // A valid token resumes the same binding page.
+  const resumed = await alice.open({
+    op: 'open',
+    workspace_id: 'ws-a',
+    native_session_id: env.sessionId,
+    mode: 'read',
+    import_after: opened.next_import_after as string
+  });
+  assert.equal(resumed.binding_id, opened.binding_id);
+
+  const elapsed = Buffer.from(
+    JSON.stringify({
+      v: 1,
+      binding_id: opened.binding_id,
+      position: 0,
+      deadline: Date.now() - 1
+    }),
+    'utf8'
+  ).toString('base64url');
+  await assert.rejects(
+    alice.open({
+      op: 'open',
+      workspace_id: 'ws-a',
+      native_session_id: env.sessionId,
+      mode: 'read',
+      import_after: elapsed
+    }),
+    hostError('stale_cursor')
+  );
+
+  const foreign = Buffer.from(
+    JSON.stringify({ v: 1, binding_id: 'pi-other-binding', position: 0, deadline: Date.now() + 900000 }),
+    'utf8'
+  ).toString('base64url');
+  await assert.rejects(
+    alice.open({
+      op: 'open',
+      workspace_id: 'ws-a',
+      native_session_id: env.sessionId,
+      mode: 'read',
+      import_after: foreign
+    }),
+    hostError('invalid_request')
+  );
+
+  // Advancing the import makes the original token regress.
+  await alice.read(opened.binding_id, 0, 3);
+  await assert.rejects(
+    alice.open({
+      op: 'open',
+      workspace_id: 'ws-a',
+      native_session_id: env.sessionId,
+      mode: 'read',
+      import_after: opened.next_import_after as string
+    }),
+    hostError('stale_cursor')
+  );
+});
+
+test('unsupported typed interaction input is rejected as plain prompt text', { skip: needsPi }, async (t) => {
+  const env = await createTestEnvironment();
+  const factory = new FakeRuntimeFactory({
+    sessionId: env.sessionId,
+    entries: writableSyntheticEntries(),
+    onPrompt: (message, runtime) => {
+      runtime.append(...turnEntries(1, message));
+      runtime.settle({ type: 'agent_settled', aborted: false });
+    }
+  });
+  const { host, server, port } = await startContract(env, factory);
+  t.after(async () => {
+    await server.close();
+    await host.close();
+    await rm(env.root, { recursive: true, force: true });
+  });
+
+  const alice = new PiHostClient({ port, token: TOKEN, peer: 'alice' });
+  const opened = await alice.open({
+    op: 'open',
+    workspace_id: 'ws-a',
+    native_session_id: env.sessionId,
+    mode: 'continue'
+  });
+  for (const prompt of ['/help me', '@README.md summarise', 'attach [attachment:notes.txt]']) {
+    await assert.rejects(
+      alice.submit({
+        op: 'submit',
+        session_id: opened.binding_id,
+        request_id: `typed-${prompt.length}`,
+        prompt
+      }),
+      hostError('unsupported_capability')
+    );
+  }
+  assert.equal(factory.promptCount, 0);
+
+  // Plain prose that merely mentions an address is still a prompt, not a typed
+  // reference.
+  const result = await alice.submit({
+    op: 'submit',
+    session_id: opened.binding_id,
+    request_id: 'plain-email',
+    prompt: 'mail me at foo@example.com about the build'
+  });
+  assert.equal(result.state, 'completed');
+  assert.equal(factory.promptCount, 1);
+});
+
 test('live frames are ephemeral and never enter the durable read', { skip: needsPi }, async (t) => {
   const env = await createTestEnvironment();
   const factory = new FakeRuntimeFactory({ sessionId: env.sessionId, entries: [] });
