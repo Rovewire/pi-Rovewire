@@ -8,6 +8,7 @@ export type HostErrorCode =
   | 'invalid_profile'
   | 'unsupported_capability'
   | 'busy'
+  | 'session_busy'
   | 'session_not_exclusive'
   | 'adaptation_gap'
   | 'execution_failed'
@@ -19,6 +20,58 @@ export type HostErrorCode =
   | 'backpressure'
   | 'payload_too_large'
   | 'gateway_unavailable';
+
+export type WireErrorCode =
+  | 'invalid_request'
+  | 'authentication'
+  | 'grant_denied'
+  | 'not_found'
+  | 'conflict'
+  | 'session_busy'
+  | 'stale_cursor'
+  | 'unsupported_capability'
+  | 'payload_too_large'
+  | 'gateway_unavailable'
+  | 'execution_failed'
+  | 'outcome_unknown';
+
+const WIRE_CODES: ReadonlySet<WireErrorCode> = new Set([
+  'invalid_request',
+  'authentication',
+  'grant_denied',
+  'not_found',
+  'conflict',
+  'session_busy',
+  'stale_cursor',
+  'unsupported_capability',
+  'payload_too_large',
+  'gateway_unavailable',
+  'execution_failed',
+  'outcome_unknown'
+]);
+
+export function toWireCode(code: HostErrorCode): WireErrorCode {
+  if (WIRE_CODES.has(code as WireErrorCode)) return code as WireErrorCode;
+  switch (code) {
+    case 'revoked':
+    case 'not_accepted':
+      return 'grant_denied';
+    case 'invalid_profile':
+      return 'invalid_request';
+    case 'busy':
+    case 'session_not_exclusive':
+    case 'backpressure':
+      return 'session_busy';
+    case 'adaptation_gap':
+      return 'outcome_unknown';
+    case 'timeout':
+      return 'execution_failed';
+    case 'disconnected':
+      return 'gateway_unavailable';
+    default:
+      return 'execution_failed';
+  }
+}
 
 export class HostError extends Error {
   readonly code: HostErrorCode;

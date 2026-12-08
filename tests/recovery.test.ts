@@ -59,8 +59,7 @@ async function openWrite(
   const opened = await host.open('alice', {
     workspace_id: 'ws-a',
     native_session_id: env.sessionId,
-    mode: 'write',
-    attestation: 'operator_closed'
+    mode: 'continue'
   });
   return { sessionId: opened.session_id };
 }

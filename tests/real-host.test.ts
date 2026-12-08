@@ -187,8 +187,7 @@ test(
     const opened = await host.open('desktop', {
       workspace_id: 'ws-real',
       native_session_id: SESSION_ID,
-      mode: 'write',
-      attestation: 'operator_closed'
+      mode: 'continue'
     });
     assert.equal(opened.native_session_id, SESSION_ID);
     assert.equal(opened.busy, false);

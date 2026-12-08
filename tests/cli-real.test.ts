@@ -233,10 +233,9 @@ test(
       op: 'open',
       workspace_id: 'ws-cli-real',
       native_session_id: SESSION_ID,
-      mode: 'write',
-      attestation: 'operator_closed'
+      mode: 'continue'
     });
-    const imported = await client.read(opened.session_id, 0, 128);
+    const imported = await client.read(opened.binding_id, 0, 128);
     assert.equal(
       imported.events.some(
         (event) => event.event.type === 'user_input' && event.event.text.includes(HISTORY_MARKER)
@@ -246,14 +245,14 @@ test(
 
     const first = await client.submit({
       op: 'submit',
-      session_id: opened.session_id,
+      session_id: opened.binding_id,
       request_id: 'cli-real-first',
       prompt: `${FIRST_MARKER} answer the CLI first prompt`
     });
     assert.equal(first.outcome, 'completed');
     const tool = await client.submit({
       op: 'submit',
-      session_id: opened.session_id,
+      session_id: opened.binding_id,
       request_id: 'cli-real-tool',
       prompt: `${TOOL_MARKER} A4_RUN_BASH run the safe bash echo`
     });

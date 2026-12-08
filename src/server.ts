@@ -1,8 +1,14 @@
 import { createServer, type Server, type Socket } from 'node:net';
 import { timingSafeEqual } from 'node:crypto';
-import { asHostError, HostError } from './errors.js';
+import { asHostError, HostError, toWireCode } from './errors.js';
 import type { PiHostService } from './host.js';
-import type { HostSessionRequest, HostSessionResponse, LocalFrame } from './protocol.js';
+import type {
+  HostLive,
+  HostOpen,
+  HostSessionRequest,
+  HostSessionResponse,
+  LocalFrame
+} from './protocol.js';
 
 const MAX_REQUEST = 256 * 1024;
 const MAX_RESPONSE = 8 * 1024 * 1024;
@@ -15,7 +21,8 @@ export interface ServerOptions {
   address?: string;
 }
 
-export class LocalHostServer {  private server: Server | undefined;
+export class LocalHostServer {
+  private server: Server | undefined;
   private readonly sockets = new Set<Socket>();
 
   constructor(private readonly options: ServerOptions) {
@@ -40,12 +47,9 @@ export class LocalHostServer {  private server: Server | undefined;
     });
     const info = this.server.address();
     if (!info || typeof info === 'string') throw new HostError('gateway_unavailable', 'server did not bind');
-    if (!isLoopbackAddress(info.address)) {
+    if (!isLoopback(info.address)) {
       await this.close();
-      throw new HostError(
-        'invalid_request',
-        `refusing non-loopback bind ${info.address}; remote exposure is unsupported`
-      );
+      throw new HostError('invalid_request', `refusing non-loopback bind ${info.address}`);
     }
     return { address: info.address, port: info.port };
   }
@@ -88,8 +92,6 @@ export class LocalHostServer {  private server: Server | undefined;
         const buffer = Buffer.concat(chunks);
         const payload = buffer.subarray(0, expected);
         socket.removeAllListeners('data');
-        // The idle timer protects incomplete requests; a fully framed request may
-        // still need a long cold start (for example the first Pi package import).
         socket.setTimeout(0);
         void this.handle(socket, payload);
       }
@@ -119,7 +121,7 @@ export class LocalHostServer {  private server: Server | undefined;
       const host = asHostError(error);
       this.write(socket, {
         ok: false,
-        error: { code: host.code, message: host.message }
+        error: { code: toWireCode(host.code), message: host.message }
       } satisfies HostSessionResponse);
     }
   }
@@ -142,31 +144,20 @@ export class LocalHostServer {  private server: Server | undefined;
 
   private async dispatch(peer: string, request: HostSessionRequest): Promise<unknown> {
     switch (request.op) {
+      case 'describe':
+        return this.options.host.describe();
       case 'catalog':
         return this.options.host.catalog(peer);
       case 'open':
-        return this.options.host.open(peer, {
-          workspace_id: request.workspace_id,
-          native_session_id: request.native_session_id,
-          ...(request.mode ? { mode: request.mode } : {}),
-          ...(request.attestation ? { attestation: request.attestation } : {})
-        });
+        return this.open(peer, request);
       case 'create':
-        return this.options.host.create(peer, {
-          workspace_id: request.workspace_id,
-          request_id: request.request_id,
-          ...(request.profile_json ? { profile_json: request.profile_json } : {})
-        });
+        return this.create(peer, request);
       case 'read':
-        return this.options.host.read(peer, request.session_id, request.after, request.max_entries ?? 64);
+        return this.read(peer, request);
       case 'submit':
-        return this.options.host.submit(
-          peer,
-          request.session_id,
-          request.request_id,
-          request.prompt,
-          request.profile_json
-        );
+        return this.submit(peer, request);
+      case 'live':
+        return this.live(peer, request);
       case 'cancel':
         return this.options.host.cancel(peer, request.session_id, request.attempt_id, request.request_id);
       case 'detail':
@@ -176,6 +167,88 @@ export class LocalHostServer {  private server: Server | undefined;
       default:
         throw new HostError('unsupported_capability', 'unknown local host-session operation');
     }
+  }
+
+  private async open(peer: string, request: Extract<HostSessionRequest, { op: 'open' }>): Promise<HostOpen> {
+    const opened = await this.options.host.open(peer, {
+      ...(request.workspace_id !== undefined ? { workspace_id: request.workspace_id } : {}),
+      native_session_id: request.native_session_id,
+      ...(request.mode ? { mode: request.mode } : {}),
+      ...(request.import_after ? { import_after: request.import_after } : {}),
+      ...(request.max_entries !== undefined ? { max_entries: request.max_entries } : {})
+    });
+    return {
+      binding_id: opened.session_id,
+      workspace_id: opened.workspace_id,
+      native_session_id: opened.native_session_id,
+      native_head: opened.native_head,
+      imported_through: opened.imported_through,
+      has_more: opened.has_more,
+      ...(opened.next_import_after ? { next_import_after: opened.next_import_after } : {}),
+      adaptation_complete: opened.adaptation_complete,
+      gaps: opened.gaps
+    };
+  }
+
+  private async create(peer: string, request: Extract<HostSessionRequest, { op: 'create' }>): Promise<HostOpen> {
+    const opened = await this.options.host.create(peer, {
+      workspace_id: request.workspace_id,
+      request_id: request.request_id,
+      ...(request.profile_json ? { profile_json: request.profile_json } : {})
+    });
+    return {
+      binding_id: opened.session_id,
+      workspace_id: opened.workspace_id,
+      native_session_id: opened.native_session_id,
+      native_head: opened.native_head,
+      imported_through: opened.imported_through,
+      has_more: opened.has_more,
+      ...(opened.next_import_after ? { next_import_after: opened.next_import_after } : {}),
+      adaptation_complete: opened.adaptation_complete,
+      gaps: opened.gaps
+    };
+  }
+
+  private async read(peer: string, request: Extract<HostSessionRequest, { op: 'read' }>): Promise<unknown> {
+    const read = await this.options.host.read(
+      peer,
+      request.session_id,
+      request.after_native_position ?? 0,
+      request.max_entries ?? 64
+    );
+    return {
+      events: read.events,
+      next_native_position: read.next_cursor,
+      has_more: read.has_more,
+      adaptation_complete: read.adaptation_complete,
+      gaps: read.gaps
+    };
+  }
+
+  private async submit(peer: string, request: Extract<HostSessionRequest, { op: 'submit' }>): Promise<unknown> {
+    const result = await this.options.host.submit(
+      peer,
+      request.session_id,
+      request.request_id,
+      request.prompt,
+      request.profile_json
+    );
+    return {
+      state: result.state,
+      cursor: result.cursor,
+      events: result.events,
+      gaps: result.gaps,
+      ...(result.outcome ? { outcome: result.outcome } : {})
+    };
+  }
+
+  private async live(peer: string, request: Extract<HostSessionRequest, { op: 'live' }>): Promise<HostLive> {
+    return this.options.host.live(
+      peer,
+      request.session_id,
+      request.after_live_checkpoint ?? 0,
+      request.max_frames ?? 64
+    );
   }
 }
 
@@ -191,11 +264,7 @@ function equalToken(left: string, right: string): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-function isLoopbackAddress(address: string): boolean {
+function isLoopback(address: string): boolean {
   const normalized = address.startsWith('::ffff:') ? address.slice('::ffff:'.length) : address;
-  return (
-    normalized === '127.0.0.1' ||
-    normalized === '::1' ||
-    normalized.startsWith('127.')
-  );
+  return normalized === '127.0.0.1' || normalized === '::1' || normalized.startsWith('127.');
 }

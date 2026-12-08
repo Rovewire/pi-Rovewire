@@ -105,12 +105,12 @@ async function openSession(
   host: PiHostService,
   env: TestEnvironment,
   peer = 'alice',
-  mode: 'read' | 'write' = 'read'
+  mode: 'read' | 'continue' = 'read'
 ): Promise<{ sessionId: string; cursor: number }> {
   const opened = await host.open(peer, {
     workspace_id: 'ws-a',
     native_session_id: env.sessionId,
-    ...(mode === 'write' ? { mode, attestation: 'operator_closed' as const } : {})
+    ...(mode === 'continue' ? { mode } : {})
   });
   return { sessionId: opened.session_id, cursor: opened.cursor };
 }
@@ -171,8 +171,8 @@ test('read and write opens report cursor zero; only write open takes a lease', {
   const writeOpen = await host.open('alice', {
     workspace_id: 'ws-a',
     native_session_id: env.sessionId,
-    mode: 'write',
-    attestation: 'operator_closed'
+    mode: 'continue',
+    
   });
   assert.equal(writeOpen.session_id, readOpen.session_id);
   assert.equal(writeOpen.cursor, 0);
@@ -183,7 +183,7 @@ test('read and write opens report cursor zero; only write open takes a lease', {
     await readFile(join(env.stateDir, 'leases', leaseFiles[0] as string), 'utf8')
   ) as { session_id: string; attestation: string };
   assert.equal(lease.session_id, readOpen.session_id);
-  assert.equal(lease.attestation, 'operator_closed');
+  assert.equal(lease.attestation, 'adapter_created');
 });
 
 test(
@@ -285,7 +285,7 @@ test('busy submit rejects without prompting Pi', { skip: needsPi }, async (t) =>
     await rm(env.root, { recursive: true, force: true });
   });
 
-  const { sessionId } = await openSession(host, env, 'alice', 'write');
+  const { sessionId } = await openSession(host, env, 'alice', 'continue');
   await assert.rejects(
     host.submit('alice', sessionId, 'req-busy', 'are you there?', undefined),
     hostError('busy')
@@ -314,7 +314,7 @@ test(
       await rm(env.root, { recursive: true, force: true });
     });
 
-    const { sessionId } = await openSession(host, env, 'alice', 'write');
+    const { sessionId } = await openSession(host, env, 'alice', 'continue');
 
     const first = await host.submit('alice', sessionId, 'req-1', 'same text', undefined);
     assert.equal(first.state, 'completed');
@@ -373,7 +373,7 @@ test('cancel records aborted settlement evidence', { skip: needsPi }, async (t) 
     await rm(env.root, { recursive: true, force: true });
   });
 
-  const { sessionId } = await openSession(host, env, 'alice', 'write');
+  const { sessionId } = await openSession(host, env, 'alice', 'continue');
   const pending = host.submit('alice', sessionId, 'req-cancel', 'please stop', undefined);
   await waitForPrompt(() => factory.lastRuntime);
   const attemptId = await waitForAttempt(host, 'alice', sessionId, 'req-cancel');
@@ -413,7 +413,7 @@ test(
       await rm(env.root, { recursive: true, force: true });
     });
 
-    const { sessionId } = await openSession(host, env, 'alice', 'write');
+    const { sessionId } = await openSession(host, env, 'alice', 'continue');
     const pending = host.submit('alice', sessionId, 'req-unknown', 'please stop', undefined);
     await waitForPrompt(() => factory.lastRuntime);
     const attemptId = await waitForAttempt(host, 'alice', sessionId, 'req-unknown');
@@ -452,7 +452,7 @@ test('concurrent submits share one runtime and reject a second attempt as busy',
     await rm(env.root, { recursive: true, force: true });
   });
 
-  const { sessionId } = await openSession(host, env, 'alice', 'write');
+  const { sessionId } = await openSession(host, env, 'alice', 'continue');
   const first = host.submit('alice', sessionId, 'concurrent-1', 'first prompt', undefined);
   await waitForPrompt(() => factory.lastRuntime);
 
@@ -496,7 +496,7 @@ test('a post-settlement read failure is recorded as outcome_unknown', { skip: ne
     await rm(env.root, { recursive: true, force: true });
   });
 
-  const { sessionId } = await openSession(host, env, 'alice', 'write');
+  const { sessionId } = await openSession(host, env, 'alice', 'continue');
   await assert.rejects(
     host.submit('alice', sessionId, 'entries-fail', 'hello', undefined),
     hostError('outcome_unknown')
@@ -518,12 +518,12 @@ test('external write adoption only accepts operator_closed', { skip: needsPi }, 
     host.open('alice', {
       workspace_id: 'ws-a',
       native_session_id: env.sessionId,
-      mode: 'write',
+      mode: 'continue',
       attestation: 'adapter_created' as LeaseAttestation
     }),
     hostError('session_not_exclusive')
   );
-  const { sessionId } = await openSession(host, env, 'alice', 'write');
+  const { sessionId } = await openSession(host, env, 'alice', 'continue');
   assert.equal(sessionId.length > 0, true);
   assert.equal(factory.promptCount, 0);
 });
@@ -560,8 +560,8 @@ test(
       host.open('bob', {
         workspace_id: 'ws-a',
         native_session_id: env.sessionId,
-        mode: 'write',
-        attestation: 'operator_closed'
+        mode: 'continue',
+        
       }),
       hostError('grant_denied')
     );
@@ -577,7 +577,7 @@ test(
       hostError('session_not_exclusive')
     );
 
-    const writeOpen = await openSession(host, env, 'alice', 'write');
+    const writeOpen = await openSession(host, env, 'alice', 'continue');
     await assert.rejects(
       host.submit('bob', writeOpen.sessionId, 'bob-write-3', 'must not execute', undefined),
       hostError('session_not_exclusive')
@@ -594,7 +594,7 @@ test('close releases a lease acquired by a write open', { skip: needsPi }, async
     await rm(env.root, { recursive: true, force: true });
   });
 
-  await openSession(host, env, 'alice', 'write');
+  await openSession(host, env, 'alice', 'continue');
   await host.close();
 
   const reopened = new PiHostService(host.config);
@@ -604,8 +604,8 @@ test('close releases a lease acquired by a write open', { skip: needsPi }, async
   const result = await reopened.open('alice', {
     workspace_id: 'ws-a',
     native_session_id: env.sessionId,
-    mode: 'write',
-    attestation: 'operator_closed'
+    mode: 'continue',
+    
   });
   assert.equal(result.native_session_id, env.sessionId);
 });
@@ -718,7 +718,7 @@ test('revocation removes catalog, history, detail, and submit without executing'
     await rm(env.root, { recursive: true, force: true });
   });
 
-  const { sessionId } = await openSession(host, env, 'alice', 'write');
+  const { sessionId } = await openSession(host, env, 'alice', 'continue');
   const first = await host.submit('alice', sessionId, 'revoke-1', 'authorized', undefined);
   assert.equal(first.state, 'completed');
   const read = await host.read('alice', sessionId, 0, 128);
@@ -766,7 +766,7 @@ test('a crashed Pi runtime is dropped and replaced on the next submit', { skip: 
     await rm(env.root, { recursive: true, force: true });
   });
 
-  const { sessionId } = await openSession(host, env, 'alice', 'write');
+  const { sessionId } = await openSession(host, env, 'alice', 'continue');
   await host.submit('alice', sessionId, 'crash-1', 'first', undefined);
   const crashed = factory.lastRuntime;
   assert.ok(crashed);
@@ -798,7 +798,7 @@ test('live deltas are delivered once and never enter durable history', { skip: n
     await rm(env.root, { recursive: true, force: true });
   });
 
-  const { sessionId } = await openSession(host, env, 'alice', 'write');
+  const { sessionId } = await openSession(host, env, 'alice', 'continue');
   await host.submit('alice', sessionId, 'live-1', 'stream only', undefined);
 
   const first = await host.read('alice', sessionId, 0, 128);
@@ -913,7 +913,7 @@ test(
       await rm(env.root, { recursive: true, force: true });
     });
 
-    const { sessionId } = await openSession(host, env, 'alice', 'write');
+    const { sessionId } = await openSession(host, env, 'alice', 'continue');
     const pending = host.submit('alice', sessionId, 'live-slow-1', 'stream this turn', undefined);
     await partial;
     const liveRead = await host.read('alice', sessionId, 0, 128);
@@ -1010,7 +1010,7 @@ test('cancellation after an adapter restart is explicitly unsupported', { skip: 
     }
   });
   const first = hostFor(env, factory);
-  const { sessionId } = await openSession(first, env, 'alice', 'write');
+  const { sessionId } = await openSession(first, env, 'alice', 'continue');
   const submitted = await first.submit('alice', sessionId, 'cancel-restart', 'finish first', undefined);
   await first.close();
 
@@ -1043,7 +1043,7 @@ test('unpaired, read-only, and revoked peers execute zero turns', { skip: needsP
     await host.close();
     await rm(env.root, { recursive: true, force: true });
   });
-  const { sessionId } = await openSession(host, env, 'alice', 'write');
+  const { sessionId } = await openSession(host, env, 'alice', 'continue');
   const workspace = host.config.workspaces[0];
   assert.ok(workspace);
 
@@ -1173,8 +1173,8 @@ test('continue, create, and read grants stay independent', { skip: needsPi }, as
     host.open('reader', {
       workspace_id: 'ws-a',
       native_session_id: env.sessionId,
-      mode: 'write',
-      attestation: 'operator_closed'
+      mode: 'continue',
+      
     }),
     hostError('grant_denied')
   );
@@ -1192,8 +1192,8 @@ test('continue, create, and read grants stay independent', { skip: needsPi }, as
   const continued = await host.open('continuer', {
     workspace_id: 'ws-a',
     native_session_id: env.sessionId,
-    mode: 'write',
-    attestation: 'operator_closed'
+    mode: 'continue',
+    
   });
   const continuedTurn = await host.submit(
     'continuer',

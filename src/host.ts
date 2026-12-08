@@ -27,6 +27,7 @@ import {
   toSummary
 } from './pi/discovery.js';
 import { RpcPiRuntime, type OpenRuntimeOptions, type PiRuntime, type RuntimeFactory } from './pi/runtime.js';
+import type { HostDescribe, HostLive, HostLiveFrame } from './protocol.js';
 import { atomicWrite, ensureDir, readJson } from './store.js';
 import type {
   AttemptOutcome,
@@ -81,12 +82,20 @@ export interface Binding {
   profile_digest?: string;
   create_fingerprint?: string;
   created_at: string;
+  native_head?: string;
+  native_head_position?: number;
+  import_started_at?: string;
+  imported_through?: number;
 }
 
 export interface OpenRequest {
-  workspace_id: string;
+  workspace_id?: string;
   native_session_id: string;
-  mode?: 'read' | 'write';
+  mode?: 'read' | 'continue';
+  import_after?: string;
+  max_entries?: number;
+  // Internal-only defense in depth: the local RPC v1 `open` never transports an
+  // attestation, and a requester can never assert adapter-created ownership.
   attestation?: LeaseAttestation;
 }
 
@@ -97,6 +106,12 @@ export interface OpenResult {
   created_at: string;
   busy: boolean;
   cursor: number;
+  native_head: string;
+  imported_through: number;
+  has_more: boolean;
+  next_import_after?: string;
+  adaptation_complete: boolean;
+  gaps: string[];
 }
 
 export interface CreateRequest {
@@ -138,6 +153,7 @@ export interface CancelResult {
 export interface DetailResult {
   reference: string;
   content: string;
+  digest: string;
 }
 
 interface DetailRecord {
@@ -147,10 +163,33 @@ interface DetailRecord {
   digest: string;
 }
 
+interface BufferedLive {
+  checkpoint: number;
+  attempt_id: string;
+  event: LiveEvent;
+}
+
+interface ImportToken {
+  v: 1;
+  binding_id: string;
+  position: number;
+  deadline: number;
+}
+
+export const IMPORT_MAX_ENTRIES = 64;
+export const IMPORT_MAX_BYTES = 1024 * 1024;
+export const IMPORT_MAX_PARTIAL_MS = 900_000;
+const IMPORT_TOKEN_VERSION = 1;
+
 export class PiHostService {
+  readonly instanceId: string;
+  readonly hostRef: string;
+  readonly displayName: string;
   private readonly owner: string;
   private readonly runtimes = new Map<string, PiRuntime>();
-  private readonly live = new Map<string, LiveEvent[]>();
+  private readonly liveHints = new Map<string, LiveEvent[]>();
+  private readonly liveFrames = new Map<string, BufferedLive[]>();
+  private readonly liveSequences = new Map<string, number>();
   private readonly unsubscribers = new Map<string, () => void>();
   private readonly exitUnsubscribers = new Map<string, () => void>();
   private readonly journal: RequestJournal;
@@ -174,6 +213,9 @@ export class PiHostService {
   private readonly journalTails = new Map<string, Promise<void>>();
 
   constructor(readonly config: PiHostConfig) {
+    this.instanceId = config.instanceId ?? 'local-default';
+    this.hostRef = `pi-rovewire:${sha256Hex(this.instanceId).slice(0, 24)}`;
+    this.displayName = `Pi Agent (${this.instanceId})`;
     this.owner = `pi-rovewire-${config.instanceId ?? process.pid}-${randomUUID()}`;
     for (const [label, value] of [
       ['stateDir', config.stateDir],
@@ -237,18 +279,32 @@ export class PiHostService {
     return { workspaces, sessions };
   }
 
+  describe(): HostDescribe {
+    return {
+      instance_id: this.instanceId,
+      host_ref: this.hostRef,
+      display_name: this.displayName,
+      operations: ['catalog', 'open', 'create', 'read', 'submit', 'live', 'cancel', 'detail', 'lookup'],
+      constraints: {
+        import: {
+          max_entries: IMPORT_MAX_ENTRIES,
+          max_bytes: IMPORT_MAX_BYTES,
+          max_partial_ms: IMPORT_MAX_PARTIAL_MS
+        },
+        live: { supported: true, mode: 'ephemeral' },
+        busy: { behavior: 'reject' },
+        cancel: { supported: true },
+        create_session: { routing: 'explicit_required' }
+      }
+    };
+  }
+
   async open(peer: string, request: OpenRequest): Promise<OpenResult> {
     const mode = request.mode ?? 'read';
-    if (mode !== 'read' && mode !== 'write') {
-      throw new HostError('invalid_request', 'open mode must be read or write');
+    if (mode !== 'read' && mode !== 'continue') {
+      throw new HostError('invalid_request', 'open mode must be read or continue');
     }
-    const workspace =
-      mode === 'write'
-        ? this.workspaceById(request.workspace_id)
-        : this.requireWorkspace(peer, request.workspace_id);
-    if (mode === 'write' && !this.canContinue(peer, workspace)) {
-      throw new HostError('grant_denied', 'workspace does not allow continuing sessions for this peer');
-    }
+    const workspace = await this.resolveWorkspace(peer, request, mode);
     const sessionPath = await findSessionPath(
       request.native_session_id,
       workspace.path,
@@ -278,31 +334,6 @@ export class PiHostService {
       binding.session_file = sessionPath;
       await this.saveBinding(binding);
     }
-    if (mode === 'write') {
-      if (this.activeAttempts.has(sessionId)) {
-        throw new HostError('busy', 'a submit is already active for this session');
-      }
-      const requested = request.attestation;
-      if (requested !== undefined && requested !== 'operator_closed') {
-        throw new HostError(
-          'session_not_exclusive',
-          'external write adoption only accepts the operator_closed attestation'
-        );
-      }
-      const attestation =
-        requested ?? (binding.attestation === 'adapter_created' ? 'adapter_created' : undefined);
-      if (!attestation) {
-        throw new HostError(
-          'session_not_exclusive',
-          'write access to a discovered session requires explicit operator_closed adoption'
-        );
-      }
-      await this.lease.acquire(sessionId, this.owner, attestation, this.config.leaseTtlMs);
-      this.leasedSessions.add(sessionId);
-      binding.attestation = attestation;
-      binding.write_peer = peer;
-      await this.saveBinding(binding);
-    }
     const runtime = this.runtimes.get(sessionId);
     let busy = false;
     if (runtime) {
@@ -320,13 +351,64 @@ export class PiHostService {
       nativeIndex: nativeIndexMap(file.entries)
     });
     await this.rememberDetails(sessionId, projected.events);
+    if (binding.native_head === undefined) {
+      const head = projected.events.at(-1);
+      binding.native_head = head?.native_entry_id ?? '';
+      binding.native_head_position = head?.native_position ?? 0;
+      binding.import_started_at = this.now().toISOString();
+      binding.imported_through = 0;
+      await this.saveBinding(binding);
+    }
+    if (request.import_after) {
+      const position = this.parseImportToken(
+        sessionId,
+        request.import_after,
+        binding.imported_through ?? 0
+      );
+      binding.imported_through = Math.max(binding.imported_through ?? 0, position);
+      await this.saveBinding(binding);
+    }
+    if (mode === 'continue') {
+      if (this.activeAttempts.has(sessionId)) {
+        throw new HostError('busy', 'a submit is already active for this session');
+      }
+      const requested = request.attestation;
+      if (requested !== undefined && requested !== 'operator_closed') {
+        throw new HostError(
+          'session_not_exclusive',
+          'a requester cannot assert adapter-created ownership'
+        );
+      }
+      const attestation: LeaseAttestation = requested ?? 'adapter_created';
+      await this.lease.acquire(sessionId, this.owner, attestation, this.config.leaseTtlMs);
+      this.leasedSessions.add(sessionId);
+      binding.attestation = attestation;
+      binding.write_peer = peer;
+      await this.saveBinding(binding);
+    }
+    const importedThrough = binding.imported_through ?? 0;
+    const headPosition = binding.native_head_position ?? 0;
     return {
       session_id: sessionId,
       workspace_id: workspace.id,
       native_session_id: request.native_session_id,
       created_at: binding.created_at,
       busy,
-      cursor: 0
+      cursor: 0,
+      native_head: binding.native_head ?? '',
+      imported_through: importedThrough,
+      has_more: importedThrough < headPosition,
+      ...(importedThrough < headPosition
+        ? {
+            next_import_after: this.mintImportToken(
+              sessionId,
+              importedThrough,
+              binding.import_started_at ?? this.now().toISOString()
+            )
+          }
+        : {}),
+      adaptation_complete: !projected.fatal,
+      gaps: projected.gaps
     };
   }
 
@@ -382,7 +464,12 @@ export class PiHostService {
         native_session_id: nativeId,
         created_at: existing.created_at,
         busy: false,
-        cursor: 0
+        cursor: 0,
+        native_head: '',
+        imported_through: 0,
+        has_more: false,
+        adaptation_complete: true,
+        gaps: []
       };
     }
     const existingPath = await findSessionPath(
@@ -418,7 +505,12 @@ export class PiHostService {
           native_session_id: nativeId,
           created_at: concurrent.created_at,
           busy: false,
-          cursor: 0
+          cursor: 0,
+          native_head: '',
+          imported_through: 0,
+          has_more: false,
+          adaptation_complete: true,
+          gaps: []
         };
       }
       const opened = await this.openRuntime({
@@ -445,7 +537,11 @@ export class PiHostService {
           profile: profile.profile,
           profile_digest: profile.digest,
           create_fingerprint: createFingerprint,
-          created_at: this.now().toISOString()
+          created_at: this.now().toISOString(),
+          native_head: '',
+          native_head_position: 0,
+          import_started_at: this.now().toISOString(),
+          imported_through: 0
         };
         await this.saveBinding(binding);
         this.registerRuntime(sessionId, runtime, profile.digest);
@@ -455,7 +551,12 @@ export class PiHostService {
           native_session_id: nativeId,
           created_at: binding.created_at,
           busy: false,
-          cursor: 0
+          cursor: 0,
+          native_head: '',
+          imported_through: 0,
+          has_more: false,
+          adaptation_complete: true,
+          gaps: []
         };
       } catch (error) {
         await runtime.close();
@@ -513,18 +614,37 @@ export class PiHostService {
       nativeIndex: nativeIndexMap(entries)
     });
     await this.rememberDetails(sessionId, projected.events);
-    const limit = Math.min(256, Math.max(1, Math.trunc(maxEntries || 64)));
+    const limit = Math.min(IMPORT_MAX_ENTRIES, Math.max(1, Math.trunc(maxEntries || IMPORT_MAX_ENTRIES)));
     const latest = projected.events.at(-1)?.native_position ?? 0;
     if (after > latest) {
       throw new HostError('stale_cursor', 'cursor is ahead of the session watermark');
     }
     const remaining = projected.events.filter((event) => event.native_position > after);
-    const page = remaining.slice(0, limit);
+    const page: ProjectedEvent[] = [];
+    let bytes = 0;
+    for (const event of remaining) {
+      if (page.length >= limit) break;
+      const size = Buffer.byteLength(JSON.stringify(event), 'utf8');
+      if (page.length > 0 && bytes + size > IMPORT_MAX_BYTES) break;
+      bytes += size;
+      page.push(event);
+    }
+    // Import progress is durable so a reconnect can resume the same cut without
+    // re-importing an entry it has already handed out.
+    const lastPosition = page.at(-1)?.native_position;
+    if (lastPosition !== undefined) {
+      const previous = binding.imported_through ?? 0;
+      if (lastPosition > previous) {
+        binding.imported_through = lastPosition;
+        binding.import_started_at ??= this.now().toISOString();
+        await this.saveBinding(binding);
+      }
+    }
     // Live deltas are ephemeral UI hints: hand each one out exactly once so a
     // reconnecting reader cannot duplicate streamed fragments. Durable history
     // remains the source of truth and is never derived from this buffer.
-    const live = [...(this.live.get(sessionId) ?? [])];
-    this.live.delete(sessionId);
+    const live = [...(this.liveHints.get(sessionId) ?? [])];
+    this.liveHints.delete(sessionId);
     return {
       events: stripDetails(page),
       live,
@@ -536,6 +656,44 @@ export class PiHostService {
       adaptation_complete: !projected.fatal,
       native_session_id: binding.native_session_id,
       workspace_id: binding.workspace_id
+    };
+  }
+
+  async live(
+    peer: string,
+    sessionId: string,
+    afterLiveCheckpoint: number,
+    maxFrames: number
+  ): Promise<HostLive> {
+    if (!Number.isFinite(afterLiveCheckpoint) || afterLiveCheckpoint < 0) {
+      throw new HostError('invalid_request', 'after_live_checkpoint must be a non-negative integer');
+    }
+    await this.requireBinding(peer, sessionId);
+    const buffered = this.liveFrames.get(sessionId) ?? [];
+    const readable = buffered.filter((frame) => frame.checkpoint > afterLiveCheckpoint);
+    const limit = Math.min(256, Math.max(1, Math.trunc(maxFrames || 64)));
+    const page = readable.slice(0, limit);
+    const frames: HostLiveFrame[] = [];
+    for (const frame of page) {
+      const kind = liveKind(frame.event);
+      if (!kind) continue;
+      frames.push({
+        kind,
+        attempt_id: frame.attempt_id,
+        ...(frame.event.tool_call_id ? { tool_call_id: frame.event.tool_call_id } : {}),
+        native_checkpoint: frame.checkpoint,
+        transient: true,
+        ...(frame.event.text !== undefined ? { text: frame.event.text } : {}),
+        ...(frame.event.status ? { status: frame.event.status } : {}),
+        ...(frame.event.outcome ? { outcome: frame.event.outcome } : {})
+      });
+    }
+    return {
+      frames,
+      ...(frames.length > 0
+        ? { next_live_checkpoint: frames.at(-1)?.native_checkpoint ?? afterLiveCheckpoint }
+        : {}),
+      has_more: page.length < readable.length
     };
   }
 
@@ -882,7 +1040,7 @@ export class PiHostService {
     if (`sha256/${digest}` !== reference || (expectedDigest && digest !== expectedDigest)) {
       throw new HostError('gateway_unavailable', 'detail digest verification failed');
     }
-    return { reference, content: record.content };
+    return { reference, content: record.content, digest };
   }
 
   async lookup(peer: string, sessionId: string, requestId: string): Promise<RequestRecord | null> {
@@ -1177,17 +1335,31 @@ export class PiHostService {
     profileDigest?: string
   ): void {
     this.runtimes.set(sessionId, runtime);
-    this.live.set(sessionId, []);
+    this.liveHints.set(sessionId, []);
+    this.liveFrames.set(sessionId, []);
+    this.liveSequences.set(sessionId, 0);
     if (profileDigest) this.runtimeProfiles.set(sessionId, profileDigest);
     const unsubscribe = runtime.onEvent((record) => {
       const event = projectLive(record, Date.now(), {
         publishReasoning: this.config.publishReasoning === true
       });
       if (!event) return;
-      const buffer = this.live.get(sessionId) ?? [];
+      const buffer = this.liveHints.get(sessionId) ?? [];
       buffer.push(event);
       if (buffer.length > 512) buffer.splice(0, buffer.length - 512);
-      this.live.set(sessionId, buffer);
+      this.liveHints.set(sessionId, buffer);
+      // Ephemeral frames are kept in memory only: they never touch the journal,
+      // the outbox, or any durable cursor, so losing them cannot fail a turn.
+      const checkpoint = (this.liveSequences.get(sessionId) ?? 0) + 1;
+      this.liveSequences.set(sessionId, checkpoint);
+      const frames = this.liveFrames.get(sessionId) ?? [];
+      frames.push({
+        checkpoint,
+        attempt_id: this.activeAttempts.get(sessionId) ?? '',
+        event
+      });
+      if (frames.length > 2048) frames.splice(0, frames.length - 2048);
+      this.liveFrames.set(sessionId, frames);
     });
     this.unsubscribers.set(sessionId, unsubscribe);
     const offExit = runtime.onExit(() => {
@@ -1207,7 +1379,9 @@ export class PiHostService {
       this.exitUnsubscribers.delete(sessionId);
       this.runtimes.delete(sessionId);
       this.runtimeProfiles.delete(sessionId);
-      this.live.delete(sessionId);
+      this.liveHints.delete(sessionId);
+      this.liveFrames.delete(sessionId);
+      this.liveSequences.delete(sessionId);
     }
   }
 
@@ -1242,6 +1416,98 @@ export class PiHostService {
       .update(`${workspaceId}\n${nativeSessionId}`)
       .digest('hex')
       .slice(0, 32)}`;
+  }
+
+  private async resolveWorkspace(
+    peer: string,
+    request: OpenRequest,
+    mode: 'read' | 'continue'
+  ): Promise<WorkspaceConfig> {
+    if (request.workspace_id !== undefined) {
+      const workspace = this.workspaceById(request.workspace_id);
+      if (!this.modePermits(peer, workspace, mode)) {
+        throw new HostError(
+          'grant_denied',
+          mode === 'continue'
+            ? 'workspace does not allow continuing sessions for this peer'
+            : 'workspace is not readable'
+        );
+      }
+      return workspace;
+    }
+    const allowed = this.config.workspaces.filter((workspace) =>
+      this.modePermits(peer, workspace, mode)
+    );
+    if (allowed.length === 0) {
+      throw new HostError('grant_denied', 'peer has no workspace grant for this open mode');
+    }
+    for (const workspace of allowed) {
+      try {
+        const sessionPath = await findSessionPath(
+          request.native_session_id,
+          workspace.path,
+          this.config.sessionDir,
+          this.config.piPackageEntry
+        );
+        await readSessionFile(sessionPath);
+        return workspace;
+      } catch (error) {
+        if (error instanceof HostError && error.code === 'not_found') continue;
+        throw error;
+      }
+    }
+    throw new HostError('not_found', 'session is not present in any readable workspace');
+  }
+
+  private modePermits(
+    peer: string,
+    workspace: WorkspaceConfig,
+    mode: 'read' | 'continue'
+  ): boolean {
+    return mode === 'continue' ? this.canContinue(peer, workspace) : this.canRead(peer, workspace);
+  }
+
+  private mintImportToken(sessionId: string, position: number, startedAt: string): string {
+    const started = Date.parse(startedAt);
+    const deadline = (Number.isFinite(started) ? started : Date.now()) + IMPORT_MAX_PARTIAL_MS;
+    const token: ImportToken = {
+      v: IMPORT_TOKEN_VERSION,
+      binding_id: sessionId,
+      position,
+      deadline
+    };
+    return Buffer.from(JSON.stringify(token), 'utf8').toString('base64url');
+  }
+
+  private parseImportToken(sessionId: string, token: string, importedThrough: number): number {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(Buffer.from(token, 'base64url').toString('utf8'));
+    } catch {
+      throw new HostError('invalid_request', 'import_after is not a valid resume token');
+    }
+    if (!parsed || typeof parsed !== 'object') {
+      throw new HostError('invalid_request', 'import_after is not a valid resume token');
+    }
+    const value = parsed as Record<string, unknown>;
+    if (
+      value.v !== IMPORT_TOKEN_VERSION ||
+      typeof value.binding_id !== 'string' ||
+      typeof value.position !== 'number' ||
+      typeof value.deadline !== 'number'
+    ) {
+      throw new HostError('invalid_request', 'import_after is not a valid resume token');
+    }
+    if (value.binding_id !== sessionId) {
+      throw new HostError('invalid_request', 'import_after belongs to another binding');
+    }
+    if (!Number.isInteger(value.position) || value.position < 0) {
+      throw new HostError('invalid_request', 'import_after position is invalid');
+    }
+    if (value.position < importedThrough || Date.now() > value.deadline) {
+      throw new HostError('stale_cursor', 'import_after has regressed or its import window elapsed');
+    }
+    return value.position;
   }
 
   private createdNativeId(peer: string, workspaceId: string, requestId: string): string {
@@ -1380,5 +1646,26 @@ function mapOutcome(outcome: AttemptOutcome): RequestRecord['state'] {
       return 'cancelled';
     default:
       return 'outcome_unknown';
+  }
+}
+
+function liveKind(event: LiveEvent): string | undefined {
+  switch (event.type) {
+    case 'message_delta':
+      return 'text_delta';
+    case 'thinking_delta':
+      return 'thinking_delta';
+    case 'tool_started':
+      return 'tool_started';
+    case 'tool_updated':
+      return 'tool_updated';
+    case 'tool_finished':
+      return 'tool_finished';
+    case 'run_started':
+      return 'run_started';
+    case 'run_finished':
+      return 'run_settled';
+    default:
+      return undefined;
   }
 }

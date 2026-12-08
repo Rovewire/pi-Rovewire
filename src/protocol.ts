@@ -1,14 +1,15 @@
-import type { LeaseAttestation } from './lease.js';
 import type { AttemptOutcome, LiveEvent, ProjectedEvent, RequestRecord } from './types.js';
 
 export type HostSessionRequest =
+  | { op: 'describe' }
   | { op: 'catalog' }
   | {
       op: 'open';
-      workspace_id: string;
+      workspace_id?: string;
       native_session_id: string;
-      mode?: 'read' | 'write';
-      attestation?: LeaseAttestation;
+      mode?: 'read' | 'continue';
+      import_after?: string;
+      max_entries?: number;
     }
   | {
       op: 'create';
@@ -16,13 +17,24 @@ export type HostSessionRequest =
       request_id: string;
       profile_json?: string;
     }
-  | { op: 'read'; session_id: string; after: number; max_entries?: number }
+  | {
+      op: 'read';
+      session_id: string;
+      after_native_position?: number;
+      max_entries?: number;
+    }
   | {
       op: 'submit';
       session_id: string;
       request_id: string;
       prompt: string;
       profile_json?: string;
+    }
+  | {
+      op: 'live';
+      session_id: string;
+      after_live_checkpoint?: number;
+      max_frames?: number;
     }
   | { op: 'cancel'; session_id: string; attempt_id: string; request_id: string }
   | { op: 'detail'; reference: string; expected_digest?: string }
@@ -33,7 +45,57 @@ export interface HostSessionError {
   message: string;
 }
 
+export interface HostDescribeConstraints {
+  import: {
+    max_entries: number;
+    max_bytes: number;
+    max_partial_ms: number;
+  };
+  live: { supported: boolean; mode: 'ephemeral' };
+  busy: { behavior: 'reject' };
+  cancel: { supported: boolean };
+  create_session: { routing: 'explicit_required' };
+}
+
+export interface HostDescribe {
+  instance_id: string;
+  host_ref: string;
+  display_name: string;
+  operations: string[];
+  constraints: HostDescribeConstraints;
+}
+
+export interface HostOpen {
+  binding_id: string;
+  workspace_id: string;
+  native_session_id: string;
+  native_head: string;
+  imported_through: number;
+  has_more: boolean;
+  next_import_after?: string;
+  adaptation_complete: boolean;
+  gaps: string[];
+}
+
+export interface HostLiveFrame {
+  kind: string;
+  attempt_id: string;
+  tool_call_id?: string;
+  native_checkpoint: number;
+  transient: true;
+  text?: string;
+  status?: string;
+  outcome?: AttemptOutcome;
+}
+
+export interface HostLive {
+  frames: HostLiveFrame[];
+  next_live_checkpoint?: number;
+  has_more: boolean;
+}
+
 export interface HostSessionResponseMap {
+  describe: HostDescribe;
   catalog: {
     workspaces: Array<{ workspace_id: string; title: string; can_create: boolean }>;
     sessions: Array<{
@@ -46,48 +108,28 @@ export interface HostSessionResponseMap {
       message_count: number;
     }>;
   };
-  open: {
-    session_id: string;
-    workspace_id: string;
-    native_session_id: string;
-    created_at: string;
-    busy: boolean;
-    cursor: number;
-  };
-  create: {
-    session_id: string;
-    workspace_id: string;
-    native_session_id: string;
-    created_at: string;
-    busy: boolean;
-    cursor: number;
-  };
+  open: HostOpen;
+  create: HostOpen;
   read: {
     events: ProjectedEvent[];
-    live: LiveEvent[];
-    gaps: string[];
-    next_cursor: number;
-    latest_cursor: number;
+    next_native_position: number;
     has_more: boolean;
-    busy: boolean;
     adaptation_complete: boolean;
-    native_session_id: string;
-    workspace_id: string;
+    gaps: string[];
   };
   submit: {
-    task_id: string;
-    attempt_id: string;
     state: RequestRecord['state'];
     cursor: number;
     events: ProjectedEvent[];
     gaps: string[];
     outcome?: AttemptOutcome;
   };
+  live: HostLive;
   cancel: {
     cancelled: true;
     evidence: { agent_settled_aborted: true; attempt_id: string };
   };
-  detail: { reference: string; content: string };
+  detail: { reference: string; content: string; digest: string };
   lookup: RequestRecord | null;
 }
 
@@ -100,3 +142,5 @@ export interface LocalFrame {
   peer: string;
   request: HostSessionRequest;
 }
+
+export type { AttemptOutcome, LiveEvent, ProjectedEvent, RequestRecord };

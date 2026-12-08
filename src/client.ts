@@ -23,6 +23,10 @@ export class PiHostClient {
     };
   }
 
+  describe(): Promise<HostSessionResponseMap['describe']> {
+    return this.call({ op: 'describe' });
+  }
+
   catalog(): Promise<HostSessionResponseMap['catalog']> {
     return this.call({ op: 'catalog' });
   }
@@ -37,16 +41,34 @@ export class PiHostClient {
 
   read(
     sessionId: string,
-    after: number,
+    afterNativePosition: number,
     maxEntries = 64
   ): Promise<HostSessionResponseMap['read']> {
-    return this.call({ op: 'read', session_id: sessionId, after, max_entries: maxEntries });
+    return this.call({
+      op: 'read',
+      session_id: sessionId,
+      after_native_position: afterNativePosition,
+      max_entries: maxEntries
+    });
   }
 
   submit(
     request: Extract<HostSessionRequest, { op: 'submit' }>
   ): Promise<HostSessionResponseMap['submit']> {
     return this.call(request);
+  }
+
+  live(
+    sessionId: string,
+    afterLiveCheckpoint?: number,
+    maxFrames?: number
+  ): Promise<HostSessionResponseMap['live']> {
+    return this.call({
+      op: 'live',
+      session_id: sessionId,
+      ...(afterLiveCheckpoint !== undefined ? { after_live_checkpoint: afterLiveCheckpoint } : {}),
+      ...(maxFrames !== undefined ? { max_frames: maxFrames } : {})
+    });
   }
 
   cancel(
