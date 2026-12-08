@@ -80,7 +80,7 @@ proposal; it does not implement the proposed wire capability.
 | --- | --- | --- |
 | `bindings/<safe_session_id>.json` | Workspace, native session ID, session file path, attestation, profile/create fingerprints, timestamps. | Host paths and session identity |
 | `leases/<sha256(session_id)>.json` | Owner, PID, attestation, acquired/heartbeat timestamps. | Operational metadata |
-| `requests/<sha256(peer + session_id)>/<sha256(request_id)>.json` | Full prompt, fingerprint, state, task/attempt IDs. | **Prompt text is plaintext** |
+| `requests/<sha256(peer + session_id)>/<sha256(request_id)>.json` | Full prompt, fingerprint, state, task/attempt IDs, baseline entry, and the native resume cursor. | **Prompt text is plaintext** |
 | `outbox/<attempt_id>.json` | Attempt reservation, last acknowledged position, pending event, terminal outcome. | Event content and tool summaries |
 | `replay/<sha256(ingress_id)>.json` | Default local replay sink: one delivered staged event per ingress ID. | Event content and tool details |
 | `details/<sha256>.json` | Raw `{arguments, result}` tool detail. | **Raw tool arguments and results** |
@@ -101,14 +101,19 @@ directory. It does not write into Pi's global configuration.
   / 15 min, ephemeral `live`, rejctive `busy`, `cancel`, explicit `create_session`).
 - `open` returns the frozen binding shape: `binding_id`, `workspace_id`,
   `native_session_id`, `native_head`, `imported_through`, `has_more`,
-  `next_import_after?`, `adaptation_complete`, and `gaps`. The write mode is
-  replaced by `continue`; a requester cannot assert ownership attestation.
+  `next_import_after?`, `adaptation_complete`, `gaps`, and the first import page
+  `entries` (up to 64 entries and 1 MiB, at or below the fixed cut, in ascending
+  `native_position`). `imported_through` and `next_import_after` are opaque
+  strings. `max_entries: 0` returns no entries while `has_more` still describes
+  the native remainder. The write mode is replaced by `continue`; a requester
+  cannot assert ownership attestation.
 - `read` pages the native history at up to 64 entries and 1 MiB per call and
   returns `next_native_position`, `has_more`, `adaptation_complete`, and `gaps`.
   Import resumes through an opaque, binding-scoped token; a regressing or
   elapsed token is `stale_cursor` and a foreign token is `invalid_request`.
 - `live` returns ephemeral frames (`text_delta`, `thinking_delta`, tool and run
   kinds) that never enter the journal, the outbox, or a durable cursor.
+  `after_live_checkpoint` and `next_live_checkpoint` are opaque strings.
 - `detail` returns `{reference, content, digest}`; the reader verifies the
   SHA-256 digest. Internal error codes collapse onto the frozen wire set,
   including `session_busy`, `stale_cursor`, and `outcome_unknown`.
@@ -213,10 +218,11 @@ directory. It does not write into Pi's global configuration.
   without a result is published at the call position; a call with a result is
   published at the result entry, so a reader whose cursor passed the call still
   receives the terminal status.
-- `native_position` is the full-file native entry index (not the active-branch
-  index) times 10000 plus a sub-offset, so appending metadata or switching
-  branches does not move an existing entry. It is still not a Core cursor:
-  compaction rewrites can renumber entries.
+- `native_position` is an absolute, 1-based, contiguous emission ordinal for the
+  lifetime of one adapter session: projection assigns the next position each time
+  it emits an event, so it is neither a per-binding value nor a multiple of an
+  index width. It is still not a Core cursor: compaction or a branch switch can
+  renumber a later projection of the same session.
 - `context_edit` entries are host-only and never rewrite an already-published
   entry. Projection keeps the original message content and emits a
   `pi.context_edit.v1` host event with the target and whether it was omitted or
