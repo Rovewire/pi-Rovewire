@@ -662,8 +662,8 @@ export class PiHostService {
   async live(
     peer: string,
     sessionId: string,
-    afterLiveCheckpoint: number,
-    maxFrames: number
+    afterLiveCheckpoint = 0,
+    maxFrames = 64
   ): Promise<HostLive> {
     if (!Number.isFinite(afterLiveCheckpoint) || afterLiveCheckpoint < 0) {
       throw new HostError('invalid_request', 'after_live_checkpoint must be a non-negative integer');

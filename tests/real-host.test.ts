@@ -301,6 +301,32 @@ test(
     await mock.waitForSlowRequest(20_000);
     const attempt = await host.lookup('desktop', opened.session_id, 'dsh2pi-request-4');
     assert.ok(attempt?.attempt_id);
+    // Ephemeral frames must surface the in-flight text before settlement, and
+    // they must never enter the durable read.
+    let liveBefore = await host.live('desktop', opened.session_id);
+    for (let poll = 0; poll < 500; poll += 1) {
+      if (liveBefore.frames.some((frame) => frame.text === 'A4 slow response partial')) break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      liveBefore = await host.live('desktop', opened.session_id);
+    }
+    assert.ok(
+      liveBefore.frames.some(
+        (frame) => frame.kind === 'text_delta' && frame.text === 'A4 slow response partial'
+      ),
+      `expected a transient slow delta: ${JSON.stringify(liveBefore.frames)}`
+    );
+    assert.equal(liveBefore.frames.every((frame) => frame.transient === true), true);
+    assert.equal(typeof liveBefore.next_live_checkpoint, 'number');
+    const durableBefore = await host.read('desktop', opened.session_id, 0, 256);
+    assert.equal(
+      durableBefore.events.some(
+        (entry) =>
+          entry.event.type === 'agent_output' &&
+          entry.event.text.includes('A4 slow response partial')
+      ),
+      false,
+      'a transient frame leaked into durable history'
+    );
     const requestsBeforeBusy = mock.requestCount;
     await assert.rejects(
       host.submit(
