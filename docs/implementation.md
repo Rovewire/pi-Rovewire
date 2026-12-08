@@ -92,18 +92,29 @@ directory. It does not write into Pi's global configuration.
 
 ### Integration and contract
 
-- No Gateway/Core/DSH integration. The only transport is the local loopback
-  protocol in `src/protocol.ts`; there is no Hello/capability negotiation and no
-  implementation of the proposed `host_session_v1`.
-- The local protocol differs from the design proposal: `open` has no
-  `request_id`/`profile_json`, `read` uses a native position instead of a Core
-  cursor, `submit` carries `profile_json` rather than a profile digest, and
-  `lookup` needs a session ID. These are intentional local shapes, but they are
-  not the reviewed wire contract.
+- The local loopback protocol implements the frozen `host_session_v1` subset:
+  `describe`, `catalog`, `open` (`read`/`continue`), `create`, `read`,
+  `submit`, `live`, `cancel`, `detail`, and `lookup`. It is still a local
+  contract; there is no Gateway/Core transport or Hello/capability negotiation.
+- `describe` returns the stable `instance_id`, an opaque `host_ref`, the
+  supported operations, and the frozen constraints (import 64 entries / 1 MiB
+  / 15 min, ephemeral `live`, rejctive `busy`, `cancel`, explicit `create_session`).
+- `open` returns the frozen binding shape: `binding_id`, `workspace_id`,
+  `native_session_id`, `native_head`, `imported_through`, `has_more`,
+  `next_import_after?`, `adaptation_complete`, and `gaps`. The write mode is
+  replaced by `continue`; a requester cannot assert ownership attestation.
+- `read` pages the native history at up to 64 entries and 1 MiB per call and
+  returns `next_native_position`, `has_more`, `adaptation_complete`, and `gaps`.
+  Import resumes through an opaque, binding-scoped token; a regressing or
+  elapsed token is `stale_cursor` and a foreign token is `invalid_request`.
+- `live` returns ephemeral frames (`text_delta`, `thinking_delta`, tool and run
+  kinds) that never enter the journal, the outbox, or a durable cursor.
+- `detail` returns `{reference, content, digest}`; the reader verifies the
+  SHA-256 digest. Internal error codes collapse onto the frozen wire set,
+  including `session_busy`, `stale_cursor`, and `outcome_unknown`.
 - No Core-side native binding, idempotent history import, ingress deduplication,
   or canonical cursor. History is re-projected from the session file on each
   read; the outbox cursor is local only.
-- No conformance or compatibility tests against a Gateway or DSH.
 - `lookup` returns `null` for a missing record, matching `src/protocol.ts`.
 - `src/cli.ts` is only a supervisor spawn surface. It accepts the documented
   serve arguments and a token file; it does not read a Gateway config file,
@@ -154,15 +165,14 @@ directory. It does not write into Pi's global configuration.
 - The lease is advisory and scoped to one `stateDir`. It does not lock the Pi
   session file and cannot detect an external Pi process. Pi itself has no session
   lock, so a second Pi process can open the same file.
-- The design requires an explicit operator attestation before taking over a
-  closed session. `open` requires an explicit `operator_closed` attestation the
-  first time a discovered session is opened for write and records it in the
-  binding; later write opens and post-restart submits reuse that recorded
-  attestation. `submit` does not accept an attestation: it requires that the
-  calling peer already performed the write open and is recorded as
-  `write_peer`, and that the peer still holds the workspace continue
-  grant. A read grant alone cannot write or submit, and a create grant does not
-  grant continuation.
+- The design requires a local host adoption instead of a requester attestation.
+  `open` in `continue` mode requires the workspace continue grant, acquires the
+  lease, and records `write_peer`; it accepts no requester-supplied ownership
+  assertion (a non-`operator_closed` attestation is rejected). `submit` does not
+  accept an attestation: it requires that the calling peer already performed the
+  continue open and is recorded as `write_peer`, and that the peer still holds
+  the workspace continue grant. A read grant alone cannot submit, and a create
+  grant does not grant continuation.
 - `SessionLease.heartbeat()` exists but is never called. `acquire()` treats a
   lease as busy while the recorded owner PID is alive, even with a stale
   heartbeat, so another adapter cannot take over a live session through expiry.
@@ -171,9 +181,9 @@ directory. It does not write into Pi's global configuration.
 
 ### Streaming
 
-- Only final entries are durable. Live deltas and tool progress stay in a
-  512-event in-memory buffer, have no cursor, are drained by the first `read`,
-  and are lost on restart.
+- Only final entries are durable. Live deltas and tool progress stay in an
+  ephemeral in-memory buffer, have no cursor, are never acknowledged into the
+  journal or outbox, and are lost on restart. `live` serves them by checkpoint.
 - Token-level durable streaming is rejected by profile validation
   (`streaming` must be `final_only`).
 
