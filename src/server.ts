@@ -1,5 +1,6 @@
 import { createServer, type Server, type Socket } from 'node:net';
 import { timingSafeEqual } from 'node:crypto';
+import { encodeCheckpoint } from './checkpoints.js';
 import { asHostError, HostError, toWireCode } from './errors.js';
 import type { PiHostService } from './host.js';
 import type {
@@ -182,11 +183,12 @@ export class LocalHostServer {
       workspace_id: opened.workspace_id,
       native_session_id: opened.native_session_id,
       native_head: opened.native_head,
-      imported_through: opened.imported_through,
+      imported_through: encodeCheckpoint(opened.imported_through),
       has_more: opened.has_more,
       ...(opened.next_import_after ? { next_import_after: opened.next_import_after } : {}),
       adaptation_complete: opened.adaptation_complete,
-      gaps: opened.gaps
+      gaps: opened.gaps,
+      entries: opened.entries
     };
   }
 
@@ -201,11 +203,12 @@ export class LocalHostServer {
       workspace_id: opened.workspace_id,
       native_session_id: opened.native_session_id,
       native_head: opened.native_head,
-      imported_through: opened.imported_through,
+      imported_through: encodeCheckpoint(opened.imported_through),
       has_more: opened.has_more,
       ...(opened.next_import_after ? { next_import_after: opened.next_import_after } : {}),
       adaptation_complete: opened.adaptation_complete,
-      gaps: opened.gaps
+      gaps: opened.gaps,
+      entries: opened.entries
     };
   }
 
@@ -246,7 +249,7 @@ export class LocalHostServer {
     return this.options.host.live(
       peer,
       request.session_id,
-      request.after_live_checkpoint ?? 0,
+      request.after_live_checkpoint,
       request.max_frames ?? 64
     );
   }

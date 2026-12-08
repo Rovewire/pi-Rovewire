@@ -60,7 +60,7 @@ export class PiHostClient {
 
   live(
     sessionId: string,
-    afterLiveCheckpoint?: number,
+    afterLiveCheckpoint?: string,
     maxFrames?: number
   ): Promise<HostSessionResponseMap['live']> {
     return this.call({

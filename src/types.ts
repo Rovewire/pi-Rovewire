@@ -45,6 +45,8 @@ export interface PiSessionSummary {
 export interface PiWorkspaceSummary {
   workspace_id: string;
   title: string;
+  can_read: boolean;
+  can_continue: boolean;
   can_create: boolean;
 }
 
@@ -66,10 +68,12 @@ export type RovewireEvent =
   | {
       type: 'tool_call';
       tool_call_id: string;
+      step_id: string;
       name: string;
       status: ToolStatus;
       summary: string;
-      step_id?: string;
+      arguments?: unknown;
+      result?: unknown;
       detail_ref?: string;
     }
   | {
@@ -206,6 +210,9 @@ export interface RequestRecord {
   // Native entry ID that was the active leaf before the prompt was accepted.
   // Local recovery narrows its receipt scan to entries after this position.
   baseline_entry_id?: string;
+  // Native position the attempt reached, so a Gateway can resume reading without
+  // re-prompting after a crash.
+  cursor?: number;
   created_at: string;
   updated_at: string;
 }

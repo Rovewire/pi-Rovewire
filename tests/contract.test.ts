@@ -4,16 +4,21 @@ import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { PiHostClient } from '../src/client.js';
+import { decodeCheckpoint, encodeCheckpoint } from '../src/checkpoints.js';
 import { HostError, type HostErrorCode } from '../src/errors.js';
 import { PiHostService, type PiHostConfig } from '../src/host.js';
 import { LocalHostServer } from '../src/server.js';
+import type { PiSessionEntry } from '../src/types.js';
 import {
   FakeRuntimeFactory,
   PRIVATE_MARKER,
+  appendLinked,
+  assistantEntry,
   createTestEnvironment,
   detectPiPackageEntry,
   writableSyntheticEntries,
   turnEntries,
+  userEntry,
   writeSessionFixture,
   type TestEnvironment
 } from './support/fake-runtime.js';
@@ -76,6 +81,22 @@ async function startContract(
 
 function sortedKeys(value: object): string[] {
   return Object.keys(value).sort();
+}
+
+// Builds a settled linear history of `pairs` user/assistant turns. Each turn
+// projects four events (user_input, step started, agent_output, step completed),
+// so 20 pairs yield 80 native positions, past the 64-entry import page limit.
+function bulkSessionEntries(pairs: number): PiSessionEntry[] {
+  const entries: PiSessionEntry[] = [];
+  for (let index = 0; index < pairs; index += 1) {
+    entries.push(userEntry(`bulk-user-${index}`, `bulk question ${index}`));
+    entries.push(assistantEntry(`bulk-assistant-${index}`, `bulk answer ${index}`, 'stop'));
+  }
+  return appendLinked([], ...entries);
+}
+
+function positionsOf(events: ReadonlyArray<{ native_position: number }>): number[] {
+  return events.map((entry) => entry.native_position);
 }
 
 test('local adapter rejects a token mismatch', async (t) => {
@@ -203,23 +224,28 @@ test('open, read, and detail match the frozen shapes and paginate', { skip: need
   assert.deepEqual(sortedKeys(opened), [
     'adaptation_complete',
     'binding_id',
+    'entries',
     'gaps',
     'has_more',
     'imported_through',
     'native_head',
     'native_session_id',
-    'next_import_after',
     'workspace_id'
   ]);
   assert.equal(opened.workspace_id, 'ws-a');
   assert.equal(opened.native_session_id, env.sessionId);
-  assert.equal(opened.imported_through, 0);
-  assert.equal(opened.has_more, true);
+  // Checkpoints are opaque strings on the wire; this session imports fully on open.
+  assert.equal(typeof opened.imported_through, 'string');
+  assert.equal(decodeCheckpoint(opened.imported_through), 10);
+  assert.equal(opened.has_more, false);
+  assert.equal(opened.next_import_after, undefined);
   assert.equal(typeof opened.native_head, 'string');
   assert.ok(opened.native_head.length > 0);
   assert.equal(opened.adaptation_complete, false);
   assert.deepEqual(opened.gaps, ['unknown required native entry type: mystery_required']);
-  assert.equal(typeof opened.next_import_after, 'string');
+  // The first import page carries the whole ten-event history, positions 1..10.
+  assert.equal(opened.entries.length, 10);
+  assert.deepEqual(positionsOf(opened.entries), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
 
   const full = await alice.read(opened.binding_id, 0, 128);
   assert.deepEqual(sortedKeys(full), [
@@ -419,6 +445,8 @@ test('a live attempt makes a second submit session_busy without a second prompt'
 test('import_after resume tokens validate binding, regression, and window', { skip: needsPi }, async (t) => {
   const env = await createTestEnvironment();
   const factory = new FakeRuntimeFactory({ sessionId: env.sessionId });
+  // Replace the small fixture with a history larger than one 64-entry import page.
+  await writeSessionFixture(env.sessionFile, env.sessionId, env.workspace, bulkSessionEntries(20));
   const { host, server, port } = await startContract(env, factory);
   t.after(async () => {
     await server.close();
@@ -433,17 +461,30 @@ test('import_after resume tokens validate binding, regression, and window', { sk
     native_session_id: env.sessionId,
     mode: 'read'
   });
+  assert.equal(opened.has_more, true);
   assert.equal(typeof opened.next_import_after, 'string');
+  assert.equal(opened.entries.length, 64);
+  assert.equal(decodeCheckpoint(opened.imported_through), 64);
+  assert.deepEqual(
+    positionsOf(opened.entries),
+    Array.from({ length: 64 }, (_, index) => index + 1)
+  );
+  const firstToken = opened.next_import_after as string;
 
-  // A valid token resumes the same binding page.
+  // A valid token resumes the same binding past the first page.
   const resumed = await alice.open({
     op: 'open',
     workspace_id: 'ws-a',
     native_session_id: env.sessionId,
     mode: 'read',
-    import_after: opened.next_import_after as string
+    import_after: firstToken
   });
   assert.equal(resumed.binding_id, opened.binding_id);
+  assert.equal(resumed.has_more, false);
+  assert.equal(resumed.next_import_after, undefined);
+  const resumedPositions = positionsOf(resumed.entries);
+  assert.equal(resumedPositions[0], 65);
+  assert.equal(decodeCheckpoint(resumed.imported_through), resumedPositions.at(-1));
 
   const elapsed = Buffer.from(
     JSON.stringify({
@@ -480,19 +521,76 @@ test('import_after resume tokens validate binding, regression, and window', { sk
     hostError('invalid_request')
   );
 
-  // Advancing the import makes the original token regress.
-  await alice.read(opened.binding_id, 0, 3);
+  // The first-page token now points behind the advanced import watermark.
   await assert.rejects(
     alice.open({
       op: 'open',
       workspace_id: 'ws-a',
       native_session_id: env.sessionId,
       mode: 'read',
-      import_after: opened.next_import_after as string
+      import_after: firstToken
     }),
     hostError('stale_cursor')
   );
 });
+
+test('open pages a large native history and resumes without duplicates', { skip: needsPi }, async (t) => {
+  const env = await createTestEnvironment();
+  const factory = new FakeRuntimeFactory({ sessionId: env.sessionId });
+  await writeSessionFixture(env.sessionFile, env.sessionId, env.workspace, bulkSessionEntries(20));
+  const { host, server, port } = await startContract(env, factory);
+  t.after(async () => {
+    await server.close();
+    await host.close();
+    await rm(env.root, { recursive: true, force: true });
+  });
+
+  const alice = new PiHostClient({ port, token: TOKEN, peer: 'alice' });
+
+  // max_entries: 0 imports nothing but still reports the native remainder.
+  const empty = await alice.open({
+    op: 'open',
+    workspace_id: 'ws-a',
+    native_session_id: env.sessionId,
+    mode: 'read',
+    max_entries: 0
+  });
+  assert.deepEqual(empty.entries, []);
+  assert.equal(empty.has_more, true);
+  assert.equal(typeof empty.next_import_after, 'string');
+  assert.equal(decodeCheckpoint(empty.imported_through), 0);
+
+  // A normal open returns the first 64 entries and a resume token.
+  const first = await alice.open({
+    op: 'open',
+    workspace_id: 'ws-a',
+    native_session_id: env.sessionId,
+    mode: 'read'
+  });
+  assert.equal(first.entries.length, 64);
+  assert.equal(first.has_more, true);
+  assert.equal(typeof first.next_import_after, 'string');
+
+  // Resuming yields the remaining entries and clears has_more.
+  const rest = await alice.open({
+    op: 'open',
+    workspace_id: 'ws-a',
+    native_session_id: env.sessionId,
+    mode: 'read',
+    import_after: first.next_import_after as string
+  });
+  assert.equal(rest.has_more, false);
+  assert.equal(rest.next_import_after, undefined);
+  assert.ok(rest.entries.length > 0);
+
+  const combined = [...first.entries, ...rest.entries];
+  assert.ok(combined.length > 64, 'the history must span more than one import page');
+  const positions = positionsOf(combined);
+  assert.deepEqual(positions, Array.from({ length: combined.length }, (_, index) => index + 1));
+  const ids = combined.map((entry) => entry.native_entry_id);
+  assert.equal(new Set(ids).size, ids.length, 'import pages must not duplicate entries');
+});
+
 
 test('unsupported typed interaction input is rejected as plain prompt text', { skip: needsPi }, async (t) => {
   const env = await createTestEnvironment();
@@ -592,7 +690,7 @@ test('live frames are ephemeral and never enter the durable read', { skip: needs
   const live = await alice.live(created.binding_id);
   assert.deepEqual(sortedKeys(live), ['frames', 'has_more', 'next_live_checkpoint']);
   assert.equal(live.has_more, false);
-  assert.equal(typeof live.next_live_checkpoint, 'number');
+  assert.equal(typeof live.next_live_checkpoint, 'string');
   const text = live.frames.find((frame) => frame.kind === 'text_delta');
   assert.ok(text);
   assert.equal(text.transient, true);
@@ -610,6 +708,6 @@ test('live frames are ephemeral and never enter the durable read', { skip: needs
 
   // A checkpoint past the buffered frames yields nothing; frames are never replayed
   // as durable history.
-  const past = await alice.live(created.binding_id, 999999);
+  const past = await alice.live(created.binding_id, encodeCheckpoint(999999));
   assert.deepEqual(past.frames, []);
 });

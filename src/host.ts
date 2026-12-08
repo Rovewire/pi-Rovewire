@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { isAbsolute, join, resolve } from 'node:path';
 import { canonicalJson, oneLine, safeLabel, sha256Hex } from './canonical.js';
+import { decodeCheckpoint, encodeCheckpoint } from './checkpoints.js';
 import { HostError, asHostError } from './errors.js';
 import { RequestJournal } from './journal.js';
 import { SessionLease, type LeaseAttestation } from './lease.js';
@@ -112,6 +113,7 @@ export interface OpenResult {
   next_import_after?: string;
   adaptation_complete: boolean;
   gaps: string[];
+  entries: ProjectedEvent[];
 }
 
 export interface CreateRequest {
@@ -259,6 +261,8 @@ export class PiHostService {
       workspaces.push({
         workspace_id: workspace.id,
         title: workspace.title,
+        can_read: this.canRead(peer, workspace),
+        can_continue: this.canContinue(peer, workspace),
         can_create: this.canCreate(peer, workspace)
       });
       const list = await listSessions(workspace.path, this.config.sessionDir, this.config.piPackageEntry);
@@ -352,20 +356,33 @@ export class PiHostService {
     });
     await this.rememberDetails(sessionId, projected.events);
     if (binding.native_head === undefined) {
-      const head = projected.events.at(-1);
-      binding.native_head = head?.native_entry_id ?? '';
-      binding.native_head_position = head?.native_position ?? 0;
+      binding.native_head = branch.at(-1)?.id ?? '';
+      binding.native_head_position = projected.events.at(-1)?.native_position ?? 0;
       binding.import_started_at = this.now().toISOString();
       binding.imported_through = 0;
       await this.saveBinding(binding);
     }
-    if (request.import_after) {
-      const position = this.parseImportToken(
-        sessionId,
-        request.import_after,
-        binding.imported_through ?? 0
-      );
-      binding.imported_through = Math.max(binding.imported_through ?? 0, position);
+    let startPosition = binding.imported_through ?? 0;
+    if (request.import_after !== undefined) {
+      const position = this.parseImportToken(sessionId, request.import_after, startPosition);
+      startPosition = Math.max(startPosition, position);
+      if (startPosition !== binding.imported_through) {
+        binding.imported_through = startPosition;
+        await this.saveBinding(binding);
+      }
+    }
+    const cutPosition = binding.native_head_position ?? 0;
+    const requestedEntries =
+      request.max_entries === undefined
+        ? IMPORT_MAX_ENTRIES
+        : Math.max(0, Math.trunc(request.max_entries));
+    const remaining = projected.events.filter(
+      (event) => event.native_position > startPosition && event.native_position <= cutPosition
+    );
+    const page = pageForImport(remaining, Math.min(IMPORT_MAX_ENTRIES, requestedEntries));
+    if (page.length > 0) {
+      binding.imported_through = page.at(-1)?.native_position ?? startPosition;
+      binding.import_started_at ??= this.now().toISOString();
       await this.saveBinding(binding);
     }
     if (mode === 'continue') {
@@ -386,8 +403,9 @@ export class PiHostService {
       binding.write_peer = peer;
       await this.saveBinding(binding);
     }
-    const importedThrough = binding.imported_through ?? 0;
-    const headPosition = binding.native_head_position ?? 0;
+    const importedThrough = binding.imported_through ?? startPosition;
+    const hasMore = importedThrough < cutPosition;
+    const startedAt = binding.import_started_at ?? this.now().toISOString();
     return {
       session_id: sessionId,
       workspace_id: workspace.id,
@@ -397,18 +415,13 @@ export class PiHostService {
       cursor: 0,
       native_head: binding.native_head ?? '',
       imported_through: importedThrough,
-      has_more: importedThrough < headPosition,
-      ...(importedThrough < headPosition
-        ? {
-            next_import_after: this.mintImportToken(
-              sessionId,
-              importedThrough,
-              binding.import_started_at ?? this.now().toISOString()
-            )
-          }
+      has_more: hasMore,
+      ...(hasMore
+        ? { next_import_after: this.mintImportToken(sessionId, importedThrough, startedAt) }
         : {}),
       adaptation_complete: !projected.fatal,
-      gaps: projected.gaps
+      gaps: projected.gaps,
+      entries: stripDetails(page)
     };
   }
 
@@ -469,7 +482,8 @@ export class PiHostService {
         imported_through: 0,
         has_more: false,
         adaptation_complete: true,
-        gaps: []
+        gaps: [],
+        entries: []
       };
     }
     const existingPath = await findSessionPath(
@@ -510,7 +524,8 @@ export class PiHostService {
           imported_through: 0,
           has_more: false,
           adaptation_complete: true,
-          gaps: []
+          gaps: [],
+          entries: []
         };
       }
       const opened = await this.openRuntime({
@@ -556,7 +571,8 @@ export class PiHostService {
           imported_through: 0,
           has_more: false,
           adaptation_complete: true,
-          gaps: []
+          gaps: [],
+          entries: []
         };
       } catch (error) {
         await runtime.close();
@@ -662,15 +678,13 @@ export class PiHostService {
   async live(
     peer: string,
     sessionId: string,
-    afterLiveCheckpoint = 0,
+    afterLiveCheckpoint?: string,
     maxFrames = 64
   ): Promise<HostLive> {
-    if (!Number.isFinite(afterLiveCheckpoint) || afterLiveCheckpoint < 0) {
-      throw new HostError('invalid_request', 'after_live_checkpoint must be a non-negative integer');
-    }
+    const after = this.decodeLiveCheckpoint(afterLiveCheckpoint);
     await this.requireBinding(peer, sessionId);
     const buffered = this.liveFrames.get(sessionId) ?? [];
-    const readable = buffered.filter((frame) => frame.checkpoint > afterLiveCheckpoint);
+    const readable = buffered.filter((frame) => frame.checkpoint > after);
     const limit = Math.min(256, Math.max(1, Math.trunc(maxFrames || 64)));
     const page = readable.slice(0, limit);
     const frames: HostLiveFrame[] = [];
@@ -691,10 +705,21 @@ export class PiHostService {
     return {
       frames,
       ...(frames.length > 0
-        ? { next_live_checkpoint: frames.at(-1)?.native_checkpoint ?? afterLiveCheckpoint }
+        ? { next_live_checkpoint: encodeCheckpoint(frames.at(-1)?.native_checkpoint ?? after) }
         : {}),
       has_more: page.length < readable.length
     };
+  }
+
+  // Live checkpoints are opaque strings on the wire; an absent or empty value
+  // means "from the beginning", and a malformed value is a caller error.
+  private decodeLiveCheckpoint(value: string | undefined): number {
+    if (value === undefined || value === '') return 0;
+    const decoded = decodeCheckpoint(value);
+    if (decoded === undefined) {
+      throw new HostError('invalid_request', 'after_live_checkpoint is not a valid checkpoint');
+    }
+    return decoded;
   }
 
   async submit(
@@ -796,7 +821,7 @@ export class PiHostService {
 
     const begun = await this.journal.begin(beginRequest);
     if (!begun.created) return this.fromRecord(begun.record);
-    const record = await this.updateJournal(begun.record, {
+    let record = await this.updateJournal(begun.record, {
       state: 'running',
       task_id: randomUUID(),
       attempt_id: randomUUID()
@@ -827,9 +852,19 @@ export class PiHostService {
 
       const before = await runtime.entries();
       const baselineEntryId = before.entries.at(-1)?.id;
-      if (baselineEntryId) {
-        await this.updateJournal(record, { baseline_entry_id: baselineEntryId });
-      }
+      const beforeProjection = projectSession(selectActiveBranch(before.entries, before.leafId), {
+        includeUserInput: false,
+        publishReasoning: this.config.publishReasoning === true,
+        settled: true,
+        nativeIndex: nativeIndexMap(before.entries)
+      });
+      // Persist the resume point before prompting so a crash-time lookup can read
+      // the session up to the last published native position without re-running.
+      const baselineCursor = beforeProjection.events.at(-1)?.native_position ?? 0;
+      record = await this.updateJournal(record, {
+        ...(baselineEntryId ? { baseline_entry_id: baselineEntryId } : {}),
+        cursor: baselineCursor
+      });
       const settleBaseline = runtime.settlementCount();
       this.attemptSettleBaselines.set(sessionId, settleBaseline);
       const settledPromise = runtime.waitForSettled(60_000, settleBaseline);
@@ -843,12 +878,6 @@ export class PiHostService {
       const settled = await settledPromise;
 
       const after = await runtime.entries();
-      const beforeProjection = projectSession(selectActiveBranch(before.entries, before.leafId), {
-        includeUserInput: false,
-        publishReasoning: this.config.publishReasoning === true,
-        settled: true,
-        nativeIndex: nativeIndexMap(before.entries)
-      });
       const afterProjection = projectSession(selectActiveBranch(after.entries, after.leafId), {
         includeUserInput: false,
         publishReasoning: this.config.publishReasoning === true,
@@ -902,7 +931,7 @@ export class PiHostService {
                 final.message?.stopReason,
                 final.message?.stopReason === 'error'
               );
-      const updated = await this.updateJournal(record, { state: mapOutcome(outcome) });
+      const updated = await this.updateJournal(record, { state: mapOutcome(outcome), cursor });
       await this.outbox.markTerminal(attemptId, mapOutcome(outcome) as OutboxTerminal);
       return {
         task_id: updated.task_id as string,
@@ -1625,7 +1654,7 @@ export class PiHostService {
       task_id: record.task_id ?? '',
       attempt_id: record.attempt_id ?? '',
       state: record.state,
-      cursor: 0,
+      cursor: record.cursor ?? 0,
       events: [],
       gaps: [],
       ...(outcome ? { outcome } : {})
@@ -1639,7 +1668,27 @@ export class PiHostService {
 
 type OutboxTerminal = NonNullable<OutboxState['terminal']>;
 
-function stripDetails(events: ProjectedEvent[]): ProjectedEvent[] {  return events.map(({ detail: _detail, ...event }) => event);
+function stripDetails(events: ProjectedEvent[]): ProjectedEvent[] {
+  return events.map(({ detail: _detail, ...event }) => event);
+}
+
+/**
+ * Take the next import page from the remaining events, honouring both the entry
+ * count cap and the serialized byte cap. `limit <= 0` yields an empty page so a
+ * caller can discover the native remainder without importing it.
+ */
+function pageForImport(events: readonly ProjectedEvent[], limit: number): ProjectedEvent[] {
+  if (limit <= 0) return [];
+  const page: ProjectedEvent[] = [];
+  let bytes = 0;
+  for (const event of events) {
+    if (page.length >= limit) break;
+    const size = Buffer.byteLength(JSON.stringify(event), 'utf8');
+    if (page.length > 0 && bytes + size > IMPORT_MAX_BYTES) break;
+    bytes += size;
+    page.push(event);
+  }
+  return page;
 }
 
 function mapOutcome(outcome: AttemptOutcome): RequestRecord['state'] {

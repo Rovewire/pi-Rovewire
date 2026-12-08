@@ -316,7 +316,7 @@ test(
       `expected a transient slow delta: ${JSON.stringify(liveBefore.frames)}`
     );
     assert.equal(liveBefore.frames.every((frame) => frame.transient === true), true);
-    assert.equal(typeof liveBefore.next_live_checkpoint, 'number');
+    assert.equal(typeof liveBefore.next_live_checkpoint, 'string');
     const durableBefore = await host.read('desktop', opened.session_id, 0, 256);
     assert.equal(
       durableBefore.events.some(

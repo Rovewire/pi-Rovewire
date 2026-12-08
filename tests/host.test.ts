@@ -129,6 +129,8 @@ test('catalog exposes only workspaces and sessions readable by the peer', { skip
     alice.workspaces.map((workspace) => workspace.workspace_id),
     ['ws-a']
   );
+  assert.equal(alice.workspaces[0]?.can_read, true);
+  assert.equal(alice.workspaces[0]?.can_continue, true);
   assert.equal(alice.workspaces[0]?.can_create, true);
   assert.equal(alice.sessions.length, 1);
   assert.equal(alice.sessions[0]?.native_session_id, env.sessionId);
@@ -139,6 +141,8 @@ test('catalog exposes only workspaces and sessions readable by the peer', { skip
     bob.workspaces.map((workspace) => workspace.workspace_id),
     ['ws-b']
   );
+  assert.equal(bob.workspaces[0]?.can_read, true);
+  assert.equal(bob.workspaces[0]?.can_continue, false);
   assert.equal(bob.workspaces[0]?.can_create, false);
   assert.deepEqual(bob.sessions, []);
 
@@ -203,8 +207,8 @@ test(
 
     const read = await host.read('alice', sessionId, 0, 128);
     assert.equal(read.events.length, 10);
-    assert.equal(read.next_cursor, 90999);
-    assert.equal(read.latest_cursor, 90999);
+    assert.equal(read.next_cursor, 10);
+    assert.equal(read.latest_cursor, 10);
     assert.equal(read.has_more, false);
     assert.equal(read.busy, false);
     assert.equal(read.adaptation_complete, false);

@@ -33,7 +33,7 @@ export type HostSessionRequest =
   | {
       op: 'live';
       session_id: string;
-      after_live_checkpoint?: number;
+      after_live_checkpoint?: string;
       max_frames?: number;
     }
   | { op: 'cancel'; session_id: string; attempt_id: string; request_id: string }
@@ -70,11 +70,12 @@ export interface HostOpen {
   workspace_id: string;
   native_session_id: string;
   native_head: string;
-  imported_through: number;
+  imported_through: string;
   has_more: boolean;
   next_import_after?: string;
   adaptation_complete: boolean;
   gaps: string[];
+  entries: ProjectedEvent[];
 }
 
 export interface HostLiveFrame {
@@ -90,14 +91,20 @@ export interface HostLiveFrame {
 
 export interface HostLive {
   frames: HostLiveFrame[];
-  next_live_checkpoint?: number;
+  next_live_checkpoint?: string;
   has_more: boolean;
 }
 
 export interface HostSessionResponseMap {
   describe: HostDescribe;
   catalog: {
-    workspaces: Array<{ workspace_id: string; title: string; can_create: boolean }>;
+    workspaces: Array<{
+      workspace_id: string;
+      title: string;
+      can_read: boolean;
+      can_continue: boolean;
+      can_create: boolean;
+    }>;
     sessions: Array<{
       native_session_id: string;
       workspace_id: string;

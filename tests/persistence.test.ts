@@ -89,6 +89,7 @@ test('outbox replays a staged pending event after a simulated crash', async (t) 
   const pending = pendingEvent('attempt-crash/1', 1, {
     type: 'tool_call',
     tool_call_id: 'call-1',
+    step_id: 'pi-step-1',
     name: 'read',
     status: 'completed',
     summary: 'read a file'

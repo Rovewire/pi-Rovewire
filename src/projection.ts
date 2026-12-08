@@ -13,7 +13,6 @@ import type {
 
 const MAX_EVENT_TEXT = 1024 * 1024;
 const MAX_DETAIL_BYTES = 1024 * 1024;
-const POSITION_WIDTH = 10_000;
 
 const TERMINAL_STOP_REASONS: ReadonlySet<string> = new Set(['stop', 'length']);
 const SKIPPED_MESSAGE_ROLES: ReadonlySet<string> = new Set([
@@ -42,6 +41,8 @@ export interface ProjectionOptions {
   publishReasoning: boolean;
   settled: boolean;
   outcome?: AttemptOutcome;
+  // Retained for callers that precomputed an index map; native positions are now
+  // absolute emission ordinals, so this no longer shifts them.
   nativeIndex?: ReadonlyMap<string, number>;
 }
 
@@ -59,7 +60,6 @@ interface ToolCall {
   name: string;
   arguments: unknown;
   stepId: string;
-  position: number;
 }
 
 interface ToolResult {
@@ -70,6 +70,8 @@ interface ToolResult {
   content: unknown;
   isError: boolean;
 }
+
+type PushEvent = (nativeEntryId: string, event: RovewireEvent, detail?: HostDetail) => void;
 
 export function nativeIndexMap(entries: readonly PiSessionEntry[]): Map<string, number> {
   const map = new Map<string, number>();
@@ -100,6 +102,12 @@ export function selectActiveBranch(
   return chain.reverse();
 }
 
+/**
+ * Project native Pi entries into the adapter's semantic event stream. Native
+ * positions are absolute, 1-based, and contiguous in emission order for the
+ * lifetime of one session: they are never per-binding and never multiply by an
+ * index width, so a Gateway can read a checkpoint directly.
+ */
 export function projectSession(
   entries: readonly PiSessionEntry[],
   options: Partial<ProjectionOptions> = {}
@@ -117,10 +125,9 @@ export function projectSession(
   // already-published entry, so projection keeps the original message content.
   const messageOf = (entry: PiSessionEntry): PiEntryMessage | undefined => entry.message;
 
-  const nativePosition = (entry: PiSessionEntry, index: number): number =>
-    (opts.nativeIndex?.get(entry.id) ?? index) * POSITION_WIDTH;
-
-  const push = (position: number, nativeEntryId: string, event: RovewireEvent, detail?: HostDetail) => {
+  let position = 0;
+  const push: PushEvent = (nativeEntryId, event, detail) => {
+    position += 1;
     events.push({
       native_entry_id: nativeEntryId,
       native_position: position,
@@ -138,7 +145,6 @@ export function projectSession(
     const message = messageOf(entry);
     if (entry.type !== 'message' || !message) continue;
     if (message.role === 'assistant') {
-      let sub = 0;
       for (const block of contentBlocks(message)) {
         if (block.type !== 'toolCall' || typeof block.id !== 'string' || !block.id) continue;
         if (toolCalls.has(block.id)) continue;
@@ -148,10 +154,8 @@ export function projectSession(
           toolCallId: block.id,
           name: typeof block.name === 'string' ? block.name : 'unknown',
           arguments: block.arguments,
-          stepId: currentStepId(entries, index, messageOf),
-          position: nativePosition(entry, index) + 100 + sub
+          stepId: currentStepId(entries, index, messageOf)
         });
-        sub += 1;
       }
     } else if (message.role === 'toolResult') {
       if (!message.toolCallId) {
@@ -170,20 +174,18 @@ export function projectSession(
     }
   }
 
-  const outcome =
-    opts.outcome ?? (opts.settled ? deriveOutcome(entries, messageOf) : undefined);
+  const outcome = opts.outcome ?? (opts.settled ? deriveOutcome(entries, messageOf) : undefined);
 
   let stepId: string | undefined;
   let stepOpen = false;
   let stepHasAssistant = false;
   let stepSucceeded = false;
-  let stepMaxPosition = 0;
   let fatal = false;
   const emittedToolCalls = new Set<string>();
 
   const closeStep = () => {
     if (stepId && stepOpen && stepSucceeded) {
-      push(stepMaxPosition + 1, `${stepId}:completed`, {
+      push(`${stepId}:completed`, {
         type: 'step_state',
         step_id: stepId,
         state: 'completed'
@@ -192,33 +194,60 @@ export function projectSession(
     stepOpen = false;
     stepHasAssistant = false;
     stepSucceeded = false;
-    stepMaxPosition = 0;
+  };
+
+  const pushToolCall = (call: ToolCall, result: ToolResult | undefined) => {
+    if (emittedToolCalls.has(call.toolCallId)) return;
+    emittedToolCalls.add(call.toolCallId);
+    const status: ToolStatus = result
+      ? result.isError
+        ? 'failed'
+        : 'completed'
+      : outcome === 'cancelled'
+        ? 'cancelled'
+        : 'failed';
+    const name = safeLabel(call.name || 'tool');
+    const detail = detailFor(call.arguments, result?.content);
+    if (detail.tooLarge) gaps.push(`tool detail for ${name} exceeds the byte limit`);
+    push(
+      `${call.entryId}:tool:${call.toolCallId}`,
+      {
+        type: 'tool_call',
+        tool_call_id: call.toolCallId,
+        step_id: call.stepId,
+        name: call.name || 'unknown',
+        status,
+        summary: oneLine(`Tool call ${name}: ${status}`),
+        arguments: call.arguments,
+        ...(result && result.content !== undefined ? { result: result.content } : {}),
+        ...(detail.detail ? { detail_ref: detail.detail.reference } : {})
+      },
+      detail.detail
+    );
   };
 
   for (let index = 0; index < entries.length && !fatal; index += 1) {
     const entry = entries[index];
     if (!entry) continue;
-    const position = nativePosition(entry, index);
     const message = messageOf(entry);
 
     if (entry.type === 'message' && message?.role === 'user') {
       if (stepOpen) closeStep();
       stepId = `pi-step-${safeLabel(entry.id)}`;
       stepOpen = true;
-      stepMaxPosition = position + 2;
       if (opts.includeUserInput) {
         const text = messageText(message);
         if (text) {
           if (Buffer.byteLength(text, 'utf8') > MAX_EVENT_TEXT) {
             gaps.push(`user input ${entry.id} exceeds the event text limit and was truncated`);
           }
-          push(position + 1, `${entry.id}:user`, {
+          push(`${entry.id}:user`, {
             type: 'user_input',
             text: boundedText(text, MAX_EVENT_TEXT)
           });
         }
       }
-      push(position + 2, `${stepId}:started`, {
+      push(`${stepId}:started`, {
         type: 'step_state',
         step_id: stepId,
         state: 'started'
@@ -227,24 +256,26 @@ export function projectSession(
     }
 
     if (entry.type !== 'message') {
-      const beforeEvents = events.length;
-      if (projectNonMessage(entry, position, push, gaps)) {
+      if (projectNonMessage(entry, push, gaps)) {
         fatal = true;
-        push(position + 999, `${entry.id}:gap`, {
+        push(`${entry.id}:gap`, {
           type: 'adaptation_gap',
           reason: gaps.at(-1) ?? 'unknown required native entry'
         });
-      }
-      if (events.length > beforeEvents && stepOpen) {
-        stepMaxPosition = Math.max(stepMaxPosition, position + 999);
       }
       continue;
     }
 
     if (!message) continue;
 
-    if (message.role === 'assistant' || message.role === 'toolResult') {
-      if (stepOpen) stepMaxPosition = Math.max(stepMaxPosition, position + 999);
+    // A tool call enters durable history at its result entry: a reader whose
+    // cursor passed the call still receives the terminal status. An unresolved
+    // call is emitted at its call position only once the run has settled.
+    if (message.role === 'toolResult') {
+      if (!message.toolCallId) continue;
+      const call = toolCalls.get(message.toolCallId);
+      if (call) pushToolCall(call, toolResults.get(message.toolCallId));
+      continue;
     }
 
     if (SKIPPED_MESSAGE_ROLES.has(message.role)) {
@@ -258,7 +289,7 @@ export function projectSession(
         if (Buffer.byteLength(text, 'utf8') > MAX_EVENT_TEXT) {
           gaps.push(`assistant output ${entry.id} exceeds the event text limit and was truncated`);
         }
-        push(position + 3, `${entry.id}:output`, {
+        push(`${entry.id}:output`, {
           type: 'agent_output',
           text: boundedText(text, MAX_EVENT_TEXT)
         });
@@ -269,7 +300,7 @@ export function projectSession(
           if (Buffer.byteLength(thinking, 'utf8') > MAX_EVENT_TEXT) {
             gaps.push(`reasoning in ${entry.id} exceeds the event text limit and was truncated`);
           }
-          push(position + 4, `${entry.id}:thinking`, {
+          push(`${entry.id}:thinking`, {
             type: 'reasoning_text',
             text: boundedText(thinking, MAX_EVENT_TEXT)
           });
@@ -284,41 +315,11 @@ export function projectSession(
           gaps.push(`tool call ${safeLabel(block.id)} lacks its call record`);
           continue;
         }
-        emittedToolCalls.add(block.id);
         const result = toolResults.get(block.id);
-        // While a call is unresolved, only the live tool_started hint exists.
-        // Durable history gets exactly one event, at the result entry, so a
-        // reader past the call position still receives the terminal state.
-        if (!result && !opts.settled) continue;
-        const status: ToolStatus = result
-          ? result.isError
-            ? 'failed'
-            : 'completed'
-          : outcome === 'cancelled'
-            ? 'cancelled'
-            : 'failed';
-        const name = safeLabel(call.name || 'tool');
-        const detail = detailFor(call.arguments, result?.content);
-        if (detail.tooLarge) gaps.push(`tool detail for ${name} exceeds the byte limit`);
-        const resultEntry = result ? entries[result.entryIndex] : undefined;
-        const position =
-          result && resultEntry
-            ? nativePosition(resultEntry, result.entryIndex) + 100
-            : call.position;
-        push(
-          position,
-          `${call.entryId}:tool:${call.toolCallId}`,
-          {
-            type: 'tool_call',
-            tool_call_id: call.toolCallId,
-            name: call.name || 'unknown',
-            status,
-            summary: oneLine(`Tool call ${name}: ${status}`),
-            step_id: call.stepId,
-            ...(detail.detail ? { detail_ref: detail.detail.reference } : {})
-          },
-          detail.detail
-        );
+        // A result exists, so the call is emitted at the result entry below.
+        if (result) continue;
+        if (!opts.settled) continue;
+        pushToolCall(call, undefined);
       }
       continue;
     }
@@ -326,24 +327,22 @@ export function projectSession(
     const reason = `unsupported message role in entry ${entry.id}`;
     gaps.push(reason);
     fatal = true;
-    push(position + 999, `${entry.id}:gap`, { type: 'adaptation_gap', reason });
+    push(`${entry.id}:gap`, { type: 'adaptation_gap', reason });
   }
 
   if (stepOpen && opts.settled && !fatal && stepHasAssistant) closeStep();
 
-  events.sort((left, right) => left.native_position - right.native_position);
   return { events, gaps, fatal };
 }
 
 function projectNonMessage(
   entry: PiSessionEntry,
-  position: number,
-  push: (position: number, id: string, event: RovewireEvent, detail?: HostDetail) => void,
+  push: PushEvent,
   gaps: string[]
 ): boolean {
   switch (entry.type) {
     case 'compaction':
-      push(position + 5, `${entry.id}:compaction`, {
+      push(`${entry.id}:compaction`, {
         type: 'host_event',
         host: 'pi',
         event: 'pi.compaction.v1',
@@ -355,7 +354,7 @@ function projectNonMessage(
       });
       return false;
     case 'branch_summary':
-      push(position + 5, `${entry.id}:branch`, {
+      push(`${entry.id}:branch`, {
         type: 'host_event',
         host: 'pi',
         event: 'pi.branch_summary.v1',
@@ -365,7 +364,7 @@ function projectNonMessage(
       return false;
     case 'context_edit': {
       const replacement = entry.replacement as { content?: unknown } | null | undefined;
-      push(position + 5, `${entry.id}:context_edit`, {
+      push(`${entry.id}:context_edit`, {
         type: 'host_event',
         host: 'pi',
         event: 'pi.context_edit.v1',

@@ -456,7 +456,9 @@ test('positions an unresolved tool only after its result arrives', () => {
   const settled = projectSession(complete, { settled: true });
   const tool = onlyToolEvent(settled.events);
   assert.equal(tool.event.status, 'completed');
-  assert.ok(tool.native_position > base.length * 10_000);
+  assert.equal(tool.native_entry_id, 'a1:tool:call_1');
+  // Absolute contiguous positions: user_input(1), step started(2), tool(3).
+  assert.equal(tool.native_position, 3);
 
   const first = projectSession(complete, { settled: false });
   const second = projectSession(complete, { settled: true });
