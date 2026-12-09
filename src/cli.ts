@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -286,15 +287,26 @@ export async function runServe(options: ServeOptions): Promise<void> {
   }
 }
 
-function isMainModule(): boolean {
-  const entry = process.argv[1];
+/**
+ * Compare two files by their real path so an npm-installed bin symlink
+ * (`node_modules/.bin/pi-rovewire -> ../@rovewire-labs/pi-rovewire/dist/cli.js`)
+ * still counts as the entry module. A lexical `resolve()` keeps the symlink
+ * path and wrongly reports the CLI as not-main, which silently no-ops on
+ * Linux/macOS where npm links the bin.
+ */
+export function sameResolvedFile(entry: string, moduleFile: string): boolean {
   if (!entry) return false;
-  const current = fileURLToPath(import.meta.url);
-  const normalize = (value: string): string => {
-    const resolved = resolve(value);
-    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
-  };
-  return normalize(entry) === normalize(current);
+  try {
+    const normalize = (value: string): string =>
+      process.platform === 'win32' ? value.toLowerCase() : value;
+    return normalize(realpathSync(resolve(entry))) === normalize(realpathSync(resolve(moduleFile)));
+  } catch {
+    return false;
+  }
+}
+
+function isMainModule(): boolean {
+  return sameResolvedFile(process.argv[1] ?? '', fileURLToPath(import.meta.url));
 }
 
 if (isMainModule()) {
