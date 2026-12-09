@@ -841,7 +841,11 @@ export class PiHostService {
     let record = await this.updateJournal(begun.record, {
       state: 'running',
       task_id: randomUUID(),
-      attempt_id: randomUUID()
+      // The host-session contract defines the attempt id as the request id the
+      // Gateway passes to `submit` (wiring doc: request_id = attempt_id). Live
+      // frames and cancellation must correlate with that same id; minting a
+      // separate local id would orphan every draft and make cancel unmatchable.
+      attempt_id: requestId
     });
     const attemptId = record.attempt_id as string;
     if (this.activeAttempts.has(sessionId)) {

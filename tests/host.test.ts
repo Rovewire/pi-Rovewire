@@ -1241,3 +1241,27 @@ test('continue, create, and read grants stay independent', { skip: needsPi }, as
   assert.equal(factory.promptCount, 2);
   assert.equal(factory.calls.length, 2);
 });
+test('submit uses the Gateway attempt id as the adapter attempt id', { skip: needsPi }, async (t) => {
+  const env = await createTestEnvironment();
+  const factory = new FakeRuntimeFactory({
+    sessionId: env.sessionId,
+    entries: writableSyntheticEntries(),
+    onPrompt: (message, runtime) => {
+      runtime.append(...turnEntries(1, message));
+      runtime.settle({ type: 'agent_settled', aborted: false });
+    }
+  });
+  const host = hostFor(env, factory);
+  t.after(async () => {
+    await host.close();
+    await rm(env.root, { recursive: true, force: true });
+  });
+
+  const { sessionId } = await openSession(host, env, 'alice', 'continue');
+  // The Gateway bridge passes the Core attempt id as its submit request id.
+  const attemptId = 'core-attempt-0123456789abcdef';
+  const result = await host.submit('alice', sessionId, attemptId, 'correlate me', undefined);
+  assert.equal(result.attempt_id, attemptId, 'the adapter adopts the Gateway attempt id');
+  const record = await host.lookup('alice', sessionId, attemptId);
+  assert.equal(record?.attempt_id, attemptId);
+});
