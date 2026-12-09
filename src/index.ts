@@ -13,6 +13,8 @@ export type {
 } from './host.js';
 export { PiHostClient } from './client.js';
 export type { HostClientOptions } from './client.js';
+export { GatewayLinkMonitor } from './lifecycle.js';
+export type { GatewayLinkMonitorOptions } from './lifecycle.js';
 export { LocalHostServer } from './server.js';
 export type { ServerOptions } from './server.js';
 export { validateProfile } from './profile.js';
@@ -47,9 +49,17 @@ export type {
   ThinkingLevel
 } from './types.js';
 export type {
+  AdapterLifecycleAck,
+  AdapterLifecycleEvent,
+  AdapterLifecycleFrame,
+  AdapterLifecycleMessage,
+  AdapterStatus,
+  GatewayLinkState,
+  GatewayLinkStatus,
   HostSessionError,
   HostSessionRequest,
   HostSessionResponse,
   HostSessionResponseMap,
-  LocalFrame
+  LocalFrame,
+  PiRuntimeStatus
 } from './protocol.js';

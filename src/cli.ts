@@ -8,6 +8,7 @@ import { HostError } from './errors.js';
 import { PiHostService, type PiHostConfig, type WorkspaceConfig } from './host.js';
 import { resolvePiPackageEntry } from './pi/discovery.js';
 import { LocalHostServer } from './server.js';
+import type { AdapterStatus } from './protocol.js';
 
 export interface ServeAddress {
   host: string;
@@ -33,6 +34,8 @@ export interface RunningServe {
   host: PiHostService;
   server: LocalHostServer;
   address: ServeAddress;
+  /** Read-only link/runtime diagnostics; also available over the `status` op. */
+  status(): AdapterStatus;
   close(): Promise<void>;
 }
 
@@ -234,6 +237,9 @@ export async function startServe(options: ServeOptions): Promise<RunningServe> {
     host,
     server,
     address: { host: bound.address, port: bound.port },
+    status(): AdapterStatus {
+      return server.adapterStatus();
+    },
     async close(): Promise<void> {
       if (closed) return;
       closed = true;
