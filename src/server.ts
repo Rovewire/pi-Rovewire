@@ -3,12 +3,17 @@ import { timingSafeEqual } from 'node:crypto';
 import { encodeCheckpoint } from './checkpoints.js';
 import { asHostError, HostError, toWireCode } from './errors.js';
 import type { PiHostService } from './host.js';
-import type {
-  HostLive,
-  HostOpen,
-  HostSessionRequest,
-  HostSessionResponse,
-  LocalFrame
+import { GatewayLinkMonitor } from './lifecycle.js';
+import {
+  isAdapterLifecycleFrame,
+  type AdapterLifecycleAck,
+  type AdapterLifecycleFrame,
+  type AdapterStatus,
+  type HostLive,
+  type HostOpen,
+  type HostSessionRequest,
+  type HostSessionResponse,
+  type LocalFrame
 } from './protocol.js';
 
 const MAX_REQUEST = 256 * 1024;
@@ -20,16 +25,20 @@ export interface ServerOptions {
   token: string;
   port?: number;
   address?: string;
+  /** Optional override for tests; defaults to a fresh monitor. */
+  links?: GatewayLinkMonitor;
 }
 
 export class LocalHostServer {
   private server: Server | undefined;
   private readonly sockets = new Set<Socket>();
+  readonly links: GatewayLinkMonitor;
 
   constructor(private readonly options: ServerOptions) {
     if (!/^[a-f0-9]{64}$/i.test(options.token)) {
       throw new HostError('invalid_request', 'local adapter token must be 64 hex characters');
     }
+    this.links = options.links ?? new GatewayLinkMonitor();
   }
 
   async listen(): Promise<{ address: string; port: number }> {
@@ -58,6 +67,7 @@ export class LocalHostServer {
   async close(): Promise<void> {
     for (const socket of this.sockets) socket.destroy();
     this.sockets.clear();
+    this.links.close();
     if (!this.server) return;
     await new Promise<void>((resolve) => this.server?.close(() => resolve()));
     this.server = undefined;
@@ -104,17 +114,29 @@ export class LocalHostServer {
       if (payload.length === 0 || payload.length > MAX_REQUEST) {
         throw new HostError('payload_too_large', 'local request is out of bounds');
       }
-      let frame: LocalFrame;
+      let parsed: unknown;
       try {
-        frame = JSON.parse(payload.toString('utf8')) as LocalFrame;
+        parsed = JSON.parse(payload.toString('utf8'));
       } catch {
         throw new HostError('invalid_request', 'local request is not valid JSON');
       }
+      if (isAdapterLifecycleFrame(parsed)) {
+        this.handleLifecycle(socket, parsed);
+        return;
+      }
+      const frame = parsed as LocalFrame;
       if (!frame || typeof frame.token !== 'string' || typeof frame.peer !== 'string' || !frame.request) {
         throw new HostError('invalid_request', 'local request is missing token, peer or request');
       }
       if (!equalToken(frame.token, this.options.token)) {
+        this.links.authenticationFailed();
         throw new HostError('authentication', 'local adapter token mismatch');
+      }
+      // `status` is a read-only diagnostic: it stays readable while the link is
+      // offline and never changes the link state. Every other operation is the
+      // handshake, so it is refused on a link that received `gateway_stopped`.
+      if (frame.request.op !== 'status' && !this.links.admit(frame.peer)) {
+        throw new HostError('gateway_unavailable', 'the Gateway link is offline');
       }
       const data = await this.dispatch(frame.peer, frame.request);
       this.write(socket, { ok: true, data } satisfies HostSessionResponse);
@@ -125,6 +147,33 @@ export class LocalHostServer {
         error: { code: toWireCode(host.code), message: host.message }
       } satisfies HostSessionResponse);
     }
+  }
+
+  /**
+   * Lifecycle frames are informational and never authenticate the link by
+   * themselves. A valid token only proves the sender may report Gateway state;
+   * `gateway_recovered` leaves the link in `handshaking` until a later
+   * token-authenticated exchange completes the handshake.
+   */
+  private handleLifecycle(socket: Socket, frame: AdapterLifecycleFrame): void {
+    let ack: AdapterLifecycleAck;
+    if (!equalToken(frame.token, this.options.token)) {
+      ack = this.links.reject(frame.lifecycle.event);
+    } else {
+      ack = this.links.observe(frame);
+    }
+    this.writeLifecycleAck(socket, ack);
+  }
+
+  private writeLifecycleAck(socket: Socket, ack: AdapterLifecycleAck): void {
+    socket.end(frame(Buffer.from(JSON.stringify(ack), 'utf8')));
+  }
+
+  adapterStatus(): AdapterStatus {
+    return {
+      gateway: this.links.status(),
+      pi: this.options.host.runtimeStatus()
+    };
   }
 
   private write(socket: Socket, response: HostSessionResponse): void {
@@ -165,6 +214,8 @@ export class LocalHostServer {
         return this.options.host.detail(peer, request.reference, request.expected_digest);
       case 'lookup':
         return this.options.host.lookup(peer, request.session_id, request.request_id);
+      case 'status':
+        return this.adapterStatus();
       default:
         throw new HostError('unsupported_capability', 'unknown local host-session operation');
     }

@@ -28,7 +28,7 @@ import {
   toSummary
 } from './pi/discovery.js';
 import { RpcPiRuntime, type OpenRuntimeOptions, type PiRuntime, type RuntimeFactory } from './pi/runtime.js';
-import type { HostDescribe, HostLive, HostLiveFrame } from './protocol.js';
+import type { HostDescribe, HostLive, HostLiveFrame, PiRuntimeStatus } from './protocol.js';
 import { atomicWrite, ensureDir, readJson } from './store.js';
 import type {
   AttemptOutcome,
@@ -300,6 +300,19 @@ export class PiHostService {
         cancel: { supported: true },
         create_session: { routing: 'explicit_required' }
       }
+    };
+  }
+
+  /**
+   * Read-only runtime availability for adapter diagnostics. `unavailable` is
+   * reported only while the adapter is closing; a not-yet-opened runtime is
+   * normal and means Pi is available on demand.
+   */
+  runtimeStatus(): PiRuntimeStatus {
+    return {
+      runtime: this.closing ? 'unavailable' : 'available',
+      open_sessions: this.runtimes.size,
+      closing: this.closing
     };
   }
 

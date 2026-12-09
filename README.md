@@ -27,6 +27,16 @@ loopback protocol:
 | `cancel` | Sends `abort` and only reports `cancelled` when `agent_settled.aborted === true` is observed for the matching live run. |
 | `detail` | Reads a SHA-256 addressed tool detail, authorizes an owning session the peer can read, and re-verifies its digest. `read`/`submit` return only `detail_ref`, never inline raw tool data. |
 | `lookup` | Returns the stored request-journal record without re-executing the prompt. |
+| `status` | Read-only diagnostics: the Gateway link state (`offline` / `handshaking` / `online`) and Pi runtime availability (`available` / `unavailable`). Works while the link is offline. |
+
+The local service also implements the `adapter_lifecycle_v1` Gateway-to-adapter
+messages (constants and types exported from `src/protocol.ts`). A
+`gateway_stopped` frame marks the link offline and refuses further requests
+without stopping Pi or the adapter process. A `gateway_recovered` frame only
+moves the link to `handshaking`; the first later request with the correct 64-hex
+token completes the handshake and reports `online`. Neither message replays a
+prompt or the outbox, and a Gateway that sends no lifecycle messages behaves
+exactly as before.
 
 `recover()` is a library-only startup hook, not a loopback operation. It scans the
 durable journal, outbox, and bindings; proves prompt receipt by re-reading the
@@ -44,6 +54,7 @@ Implementation coverage in this tree:
 - `tests/contract.test.ts` — loopback server/client round-trips, token checks, loopback-only binding, and authorization.
 - `tests/cli.test.ts` — serve argument parsing, token-file validation, loopback start/stop, the spawned bin, and catalog wiring.
 - `tests/recovery.test.ts` — adapter restart, lost outbox acknowledgement, crash-before-receipt, native-session reopen, and private-content recovery.
+- `tests/lifecycle.test.ts` — `gateway_stopped` → offline, `gateway_recovered` → handshake → online, rejected recovery stays offline, no prompt/outbox replay, and old-Gateway behavior.
 - `tests/real-pi.test.ts` — opt-in real Pi runtime integration (skipped unless `PI_ROVEWIRE_REAL=1`).
 - `tests/real-host.test.ts` — opt-in real Pi host end-to-end: discovery, binding, history import, serial submits, tool projection, busy rejection, cancellation, and restart (skipped unless `PI_ROVEWIRE_REAL=1`).
 - `tests/cli-real.test.ts` — opt-in real Pi CLI serve smoke: catalog, open, submit, tool detail, and shutdown (skipped unless `PI_ROVEWIRE_REAL=1`).

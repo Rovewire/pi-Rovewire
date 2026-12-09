@@ -3,6 +3,7 @@ import type { AttemptOutcome, LiveEvent, ProjectedEvent, RequestRecord } from '.
 export type HostSessionRequest =
   | { op: 'describe' }
   | { op: 'catalog' }
+  | { op: 'status' }
   | {
       op: 'open';
       workspace_id?: string;
@@ -139,6 +140,7 @@ export interface HostSessionResponseMap {
   };
   detail: { reference: string; content: string; digest: string };
   lookup: RequestRecord | null;
+  status: AdapterStatus;
 }
 
 export type HostSessionResponse =
@@ -149,6 +151,86 @@ export interface LocalFrame {
   token: string;
   peer: string;
   request: HostSessionRequest;
+}
+
+/**
+ * `adapter_lifecycle_v1`: the local Gateway-to-adapter lifecycle contract.
+ *
+ * A lifecycle frame is informational: it never authenticates either side and
+ * never carries a prompt or an attempt. Delivery of `gateway_recovered` is not
+ * proof that the Gateway link is usable; the adapter must complete its own
+ * token-authenticated handshake before reporting `online`.
+ */
+export const ADAPTER_LIFECYCLE_V1 = 'adapter_lifecycle_v1';
+
+export const ADAPTER_LIFECYCLE_EVENTS = ['gateway_stopped', 'gateway_recovered'] as const;
+
+export type AdapterLifecycleEvent = (typeof ADAPTER_LIFECYCLE_EVENTS)[number];
+
+export type GatewayLinkState = 'offline' | 'handshaking' | 'online';
+
+export interface AdapterLifecycleMessage {
+  /** Contract name; always {@link ADAPTER_LIFECYCLE_V1}. */
+  version: string;
+  event: AdapterLifecycleEvent;
+  gateway_instance: string;
+  gateway_endpoint?: string;
+  sent_at_unix_ms: number;
+}
+
+/** One local lifecycle frame: the existing adapter credential plus one message. */
+export interface AdapterLifecycleFrame {
+  token: string;
+  peer: string;
+  lifecycle: AdapterLifecycleMessage;
+}
+
+/** Reply to one lifecycle frame. `rehandshake` never means "authenticated". */
+export interface AdapterLifecycleAck {
+  ok: boolean;
+  version: string;
+  event: AdapterLifecycleEvent;
+  rehandshake: boolean;
+}
+
+export interface GatewayLinkStatus {
+  /** Peer label of the Gateway that owns this link. */
+  peer: string;
+  state: GatewayLinkState;
+  gateway_instance?: string;
+  gateway_endpoint?: string;
+  changed_at?: string;
+  /** Set only by a token-authenticated exchange, never by a notification. */
+  last_authenticated_at?: string;
+}
+
+export interface PiRuntimeStatus {
+  /** `unavailable` only while the adapter is shutting down. */
+  runtime: 'available' | 'unavailable';
+  open_sessions: number;
+  closing: boolean;
+}
+
+/** Read-only adapter diagnostics, served by the local `status` operation. */
+export interface AdapterStatus {
+  gateway: GatewayLinkStatus;
+  pi: PiRuntimeStatus;
+}
+
+export function isAdapterLifecycleFrame(value: unknown): value is AdapterLifecycleFrame {
+  if (!value || typeof value !== 'object') return false;
+  const frame = value as Record<string, unknown>;
+  if (typeof frame.token !== 'string' || typeof frame.peer !== 'string') return false;
+  const lifecycle = frame.lifecycle;
+  if (!lifecycle || typeof lifecycle !== 'object') return false;
+  const message = lifecycle as Record<string, unknown>;
+  return (
+    message.version === ADAPTER_LIFECYCLE_V1 &&
+    typeof message.event === 'string' &&
+    (ADAPTER_LIFECYCLE_EVENTS as readonly string[]).includes(message.event) &&
+    typeof message.gateway_instance === 'string' &&
+    typeof message.sent_at_unix_ms === 'number'
+  );
 }
 
 export type { AttemptOutcome, LiveEvent, ProjectedEvent, RequestRecord };

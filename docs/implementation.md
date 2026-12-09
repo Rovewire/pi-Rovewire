@@ -14,8 +14,9 @@ proposal; it does not implement the proposed wire capability.
 | --- | --- | --- |
 | `src/index.ts` | Public package surface. Re-exports the service, client, server, profile validator, projection helpers, persistence primitives, Pi runtime, and protocol/types. | — |
 | `src/types.ts` | Shared domain types: Pi profile, catalog summaries, `RovewireEvent`, `ProjectedEvent`, live events, Pi session entries/state, request records. | — |
-| `src/protocol.ts` | Local request and response union for `catalog`, `open`, `create`, `read`, `submit`, `cancel`, `detail`, and `lookup`, plus the `LocalFrame` envelope. | — |
-| `src/server.ts` | Loopback TCP server. Four-byte big-endian length framing, one request per connection, 256 KiB request and 8 MiB response bounds, 15 s socket timeout, 32-connection cap, constant-time 64-hex token check, dispatch into `PiHostService`. | TCP `127.0.0.1` by default |
+| `src/protocol.ts` | Local request and response union for `catalog`, `open`, `create`, `read`, `submit`, `cancel`, `detail`, `lookup`, and `status`, plus the `LocalFrame` envelope and the `adapter_lifecycle_v1` constants/types. | — |
+| `src/lifecycle.ts` | `GatewayLinkMonitor`: tracks `offline`/`handshaking`/`online`, the `gateway_stopped`/`gateway_recovered` transitions, and the bounded recovered-handshake timeout. It never touches a Pi runtime or the outbox. | — |
+| `src/server.ts` | Loopback TCP server. Four-byte big-endian length framing, one request per connection, 256 KiB request and 8 MiB response bounds, 15 s socket timeout, 32-connection cap, constant-time 64-hex token check, lifecycle frame handling, dispatch into `PiHostService`. | TCP `127.0.0.1` by default |
 | `src/client.ts` | Loopback client matching the server framing; 90 s default timeout; maps error frames to `HostError`. | TCP |
 | `src/host.ts` | Core orchestration. Implements all host operations, independent read/continue/create workspace grants, session bindings, runtime lifecycle, live buffers, detail storage, and outcome mapping. | `stateDir` plus Pi runtime |
 | `src/cli.ts` | `pi-rovewire serve` entry point for a Gateway supervisor: parses the supplied serve flags, reads the token file, constructs `PiHostService` and `LocalHostServer`, and closes both on `SIGINT`/`SIGTERM`. It never reads a Gateway config file or `secret_key`, and writes no stdout. | Token file, TCP listener, `stateDir` |
@@ -94,8 +95,15 @@ directory. It does not write into Pi's global configuration.
 
 - The local loopback protocol implements the frozen `host_session_v1` subset:
   `describe`, `catalog`, `open` (`read`/`continue`), `create`, `read`,
-  `submit`, `live`, `cancel`, `detail`, and `lookup`. It is still a local
-  contract; there is no Gateway/Core transport or Hello/capability negotiation.
+  `submit`, `live`, `cancel`, `detail`, `lookup`, and the read-only `status`
+  diagnostic. It is still a local contract; there is no Gateway/Core transport
+  or Hello/capability negotiation.
+- The local service accepts `adapter_lifecycle_v1` frames
+  (`gateway_stopped`/`gateway_recovered`) before the request dispatch. The
+  implementation is in `src/lifecycle.ts`; constants and types are exported
+  from `src/protocol.ts`. `gateway_stopped` refuses later non-`status`
+  requests until a `gateway_recovered` and a successful token handshake. A
+  Gateway that never sends lifecycle frames sees the unchanged behavior.
 - `describe` returns the stable `instance_id`, an opaque `host_ref`, the
   supported operations, and the frozen constraints (import 64 entries / 1 MiB
   / 15 min, ephemeral `live`, rejctive `busy`, `cancel`, explicit `create_session`).

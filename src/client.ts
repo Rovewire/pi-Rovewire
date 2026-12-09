@@ -1,6 +1,13 @@
 import { connect, type Socket } from 'node:net';
 import { HostError } from './errors.js';
-import type { HostSessionRequest, HostSessionResponse, HostSessionResponseMap } from './protocol.js';
+import {
+  ADAPTER_LIFECYCLE_V1,
+  type AdapterLifecycleAck,
+  type AdapterLifecycleEvent,
+  type HostSessionRequest,
+  type HostSessionResponse,
+  type HostSessionResponseMap
+} from './protocol.js';
 
 export interface HostClientOptions {
   host?: string;
@@ -89,7 +96,54 @@ export class PiHostClient {
     return this.call({ op: 'lookup', session_id: sessionId, request_id: requestId });
   }
 
+  /** Read-only adapter diagnostics: Gateway link state and Pi runtime. */
+  status(): Promise<HostSessionResponseMap['status']> {
+    return this.call({ op: 'status' });
+  }
+
+  /**
+   * Send one `adapter_lifecycle_v1` frame to a local adapter.
+   *
+   * This is the Gateway side of the contract: informational only, never an
+   * authentication or execution request. The reply is the adapter's ack; a
+   * link that does not implement the contract answers with an ordinary RPC
+   * error frame, which is reported as `unsupported`.
+   */
+  lifecycle(
+    event: AdapterLifecycleEvent,
+    details: { gatewayInstance: string; gatewayEndpoint?: string; now?: number }
+  ): Promise<AdapterLifecycleAck | 'unsupported'> {
+    return this.exchange(
+      {
+        token: this.options.token,
+        peer: this.options.peer,
+        lifecycle: {
+          version: ADAPTER_LIFECYCLE_V1,
+          event,
+          gateway_instance: details.gatewayInstance,
+          ...(details.gatewayEndpoint !== undefined
+            ? { gateway_endpoint: details.gatewayEndpoint }
+            : {}),
+          sent_at_unix_ms: details.now ?? Date.now()
+        }
+      },
+      (body) => {
+        const parsed = JSON.parse(body.toString('utf8')) as
+          | AdapterLifecycleAck
+          | { ok: false; error: unknown };
+        return parsed.ok === false && 'error' in parsed ? 'unsupported' : (parsed as AdapterLifecycleAck);
+      }
+    );
+  }
+
   private call<T>(request: HostSessionRequest): Promise<T> {
+    return this.exchange(
+      { token: this.options.token, peer: this.options.peer, request },
+      (body) => this.parseResponse<T>(body)
+    );
+  }
+
+  private exchange<T>(payload: unknown, resolveBody: (body: Buffer) => T): Promise<T> {
     return new Promise((resolve, reject) => {
       const socket = connect({ host: this.options.host, port: this.options.port });
       const chunks: Buffer[] = [];
@@ -111,11 +165,7 @@ export class PiHostClient {
       };
 
       socket.on('connect', () => {
-        socket.write(frame({
-          token: this.options.token,
-          peer: this.options.peer,
-          request
-        }));
+        socket.write(frame(payload));
       });
       socket.on('data', (chunk) => {
         chunks.push(chunk);
@@ -127,7 +177,13 @@ export class PiHostClient {
         }
         if (expected !== undefined && total(chunks) >= expected) {
           const body = Buffer.concat(chunks).subarray(0, expected);
-          finish(() => this.resolve(body, resolve, reject));
+          finish(() => {
+            try {
+              resolve(resolveBody(body));
+            } catch (error) {
+              reject(error);
+            }
+          });
         }
       });
       socket.on('error', (error) => finish(() => reject(error)));
@@ -137,19 +193,17 @@ export class PiHostClient {
     });
   }
 
-  private resolve<T>(body: Buffer, resolve: (value: T) => void, reject: (error: Error) => void): void {
+  private parseResponse<T>(body: Buffer): T {
     let response: HostSessionResponse;
     try {
       response = JSON.parse(body.toString('utf8')) as HostSessionResponse;
     } catch {
-      reject(new HostError('gateway_unavailable', 'local adapter returned invalid JSON'));
-      return;
+      throw new HostError('gateway_unavailable', 'local adapter returned invalid JSON');
     }
     if (!response.ok) {
-      reject(new HostError(response.error.code as HostError['code'], response.error.message));
-      return;
+      throw new HostError(response.error.code as HostError['code'], response.error.message);
     }
-    resolve(response.data as T);
+    return response.data as T;
   }
 }
 
