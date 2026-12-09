@@ -227,5 +227,25 @@ test('a handshaking link times out back to offline instead of reporting online',
   assert.equal(monitor.status().state, 'handshaking');
   await new Promise((resolve) => setTimeout(resolve, 30));
   assert.equal(monitor.status().state, 'offline');
+  // An idle adapter stays reachable: a late token-authenticated exchange still
+  // completes the handshake instead of being refused forever.
+  assert.equal(monitor.admit('alice'), true);
+  assert.equal(monitor.status().state, 'online');
+  monitor.close();
+});
+
+test('gateway_stopped keeps refusing requests until a recovery handshake', async () => {
+  const monitor = new GatewayLinkMonitor({ handshakeTimeoutMs: 10 });
+  monitor.observe({
+    token: TOKEN,
+    peer: 'alice',
+    lifecycle: {
+      version: 'adapter_lifecycle_v1',
+      event: 'gateway_stopped',
+      gateway_instance: GATEWAY,
+      sent_at_unix_ms: 1
+    }
+  });
+  assert.equal(monitor.admit('alice'), false, 'a stopped link refuses every request');
   monitor.close();
 });

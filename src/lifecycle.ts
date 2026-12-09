@@ -141,9 +141,12 @@ export class GatewayLinkMonitor {
     if (this.handshakeTimeoutMs <= 0 || this.closed) return;
     this.timer = setTimeout(() => {
       if (this.state === 'handshaking') {
-        // A recovery that never completed a token handshake is not online.
+        // A recovery that never completed a token handshake is not online, but
+        // an idle adapter must stay reachable: the next legitimate
+        // token-authenticated exchange still completes the handshake. Only an
+        // explicit `gateway_stopped` or a failed authentication keeps the link
+        // closed.
         this.state = 'offline';
-        this.stopped = true;
         this.changedAt = this.now().toISOString();
       }
       this.timer = undefined;
