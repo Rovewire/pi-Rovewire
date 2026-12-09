@@ -1,0 +1,130 @@
+import { HostError } from '../errors.js';
+import type { PiRpcRecord, PiSessionEntry, PiSessionState } from '../types.js';
+import { PiRpcProcess, type PiProcessOptions } from './rpc.js';
+
+export interface PiRuntime {
+  state(): Promise<PiSessionState>;
+  entries(since?: string): Promise<{ entries: PiSessionEntry[]; leafId: string | null }>;
+  prompt(message: string): Promise<{ disposition: string }>;
+  abort(): Promise<void>;
+  waitForSettled(timeoutMs?: number, afterCount?: number): Promise<PiRpcRecord>;
+  settlementCount(): number;
+  onEvent(listener: (record: PiRpcRecord) => void): () => void;
+  onExit(listener: () => void): () => void;
+  lastSettled(): PiRpcRecord | undefined;
+  close(): Promise<void>;
+  nativeSessionId(): Promise<string>;
+}
+
+export interface OpenRuntimeOptions {
+  piCli: string;
+  workspace: string;
+  agentDir: string;
+  sessionDir: string;
+  nativeSessionId?: string;
+  sessionFile?: string;
+  provider?: string;
+  model?: string;
+  thinking?: string;
+  tools?: string[];
+  env?: Record<string, string>;
+}
+
+export type RuntimeFactory = (options: OpenRuntimeOptions) => Promise<PiRuntime>;
+
+export class RpcPiRuntime implements PiRuntime {
+  private constructor(private readonly process: PiRpcProcess) {}
+
+  static async open(options: OpenRuntimeOptions): Promise<RpcPiRuntime> {
+    const processOptions: PiProcessOptions = {
+      cli: options.piCli,
+      cwd: options.workspace,
+      agentDir: options.agentDir,
+      sessionDir: options.sessionDir,
+      ...(options.nativeSessionId ? { sessionId: options.nativeSessionId } : {}),
+      ...(options.sessionFile ? { sessionFile: options.sessionFile } : {}),
+      ...(options.provider ? { provider: options.provider } : {}),
+      ...(options.model ? { model: options.model } : {}),
+      ...(options.thinking ? { thinking: options.thinking } : {}),
+      ...(options.tools ? { tools: options.tools } : {}),
+      ...(options.env ? { env: options.env } : {})
+    };
+    const process = new PiRpcProcess(processOptions);
+    const runtime = new RpcPiRuntime(process);
+    try {
+      await runtime.state();
+      return runtime;
+    } catch (error) {
+      await process.close(1000);
+      throw error;
+    }
+  }
+
+  state(): Promise<PiSessionState> {
+    return this.process.getState();
+  }
+
+  entries(since?: string): Promise<{ entries: PiSessionEntry[]; leafId: string | null }> {
+    return since ? this.process.getEntries(since) : this.process.getEntries();
+  }
+
+  prompt(message: string): Promise<{ disposition: string }> {
+    return this.process.prompt(message);
+  }
+
+  abort(): Promise<void> {
+    return this.process.abort();
+  }
+
+  waitForSettled(timeoutMs = 30000, afterCount?: number): Promise<PiRpcRecord> {
+    return this.process.waitForSettled(timeoutMs, afterCount);
+  }
+
+  settlementCount(): number {
+    return this.process.settledCountValue;
+  }
+
+  onEvent(listener: (record: PiRpcRecord) => void): () => void {
+    return this.process.onEvent(listener);
+  }
+
+  onExit(listener: () => void): () => void {
+    let active = true;
+    void this.process.exit().then(() => {
+      if (active) listener();
+    });
+    return () => {
+      active = false;
+    };
+  }
+
+  lastSettled(): PiRpcRecord | undefined {
+    return this.process.lastSettledRecord;
+  }
+
+  async close(): Promise<void> {
+    await this.process.close();
+  }
+
+  async nativeSessionId(): Promise<string> {
+    return (await this.state()).session_id;
+  }
+
+  stderr(): string {
+    return this.process.stderr();
+  }
+
+  static async assertAvailable(options: OpenRuntimeOptions): Promise<void> {
+    const runtime = await RpcPiRuntime.open(options);
+    try {
+      await runtime.state();
+    } finally {
+      await runtime.close();
+    }
+  }
+}
+
+export function requireRuntime(runtime: PiRuntime | undefined): PiRuntime {
+  if (!runtime) throw new HostError('execution_failed', 'Pi runtime is not open');
+  return runtime;
+}
