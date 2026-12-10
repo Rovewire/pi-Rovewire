@@ -54,8 +54,9 @@ export function toWireCode(code: HostErrorCode): WireErrorCode {
   if (WIRE_CODES.has(code as WireErrorCode)) return code as WireErrorCode;
   switch (code) {
     case 'revoked':
-    case 'not_accepted':
       return 'grant_denied';
+    case 'not_accepted':
+      return 'execution_failed';
     case 'invalid_profile':
       return 'invalid_request';
     case 'busy':
