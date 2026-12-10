@@ -104,7 +104,8 @@ export class PiRpcProcess extends EventEmitter {
     const finish = (code: number | null, signal: NodeJS.Signals | null) => {
       if (this.exited) return;
       this.exited = true;
-      const error = new HostError('execution_failed', 'Pi process exited');
+      const reason = signal ? `signal ${signal}` : `exit code ${code}`;
+      const error = new HostError('execution_failed', `Pi process exited (${reason})`);
       this.failAll(error);
       for (const waiter of this.settledWaiters.splice(0)) {
         clearTimeout(waiter.timer);

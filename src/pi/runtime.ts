@@ -1,4 +1,6 @@
-import { HostError } from '../errors.js';
+import { stat } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import { asHostError, HostError } from '../errors.js';
 import type { PiRpcRecord, PiSessionEntry, PiSessionState } from '../types.js';
 import { PiRpcProcess, type PiProcessOptions } from './rpc.js';
 
@@ -36,6 +38,15 @@ export class RpcPiRuntime implements PiRuntime {
   private constructor(private readonly process: PiRpcProcess) {}
 
   static async open(options: OpenRuntimeOptions): Promise<RpcPiRuntime> {
+    if (/\.[cm]?[jt]s$/i.test(options.piCli)) {
+      const script = resolve(options.workspace, options.piCli);
+      const entry = await stat(script).catch((error: unknown) => {
+        throw new HostError('execution_failed', `cannot access Pi CLI at ${script}: ${asHostError(error).message}`);
+      });
+      if (!entry.isFile()) {
+        throw new HostError('execution_failed', `Pi CLI is not a file at ${script}`);
+      }
+    }
     const processOptions: PiProcessOptions = {
       cli: options.piCli,
       cwd: options.workspace,
@@ -56,7 +67,10 @@ export class RpcPiRuntime implements PiRuntime {
       return runtime;
     } catch (error) {
       await process.close(1000);
-      throw error;
+      throw new HostError(
+        'execution_failed',
+        `Pi failed to start with piCli ${options.piCli}: ${asHostError(error).message}`
+      );
     }
   }
 
