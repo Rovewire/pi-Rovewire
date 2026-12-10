@@ -54,6 +54,33 @@ const VALUE_FLAGS = new Set([
   '--tools'
 ]);
 
+const USAGE = `Usage:
+  pi-rovewire --help
+  pi-rovewire serve [options]
+  pi-rovewire serve --help
+
+Start a local Pi host adapter for the Rovewire Gateway.
+
+Required serve options:
+  --address <host:port>       Loopback listener, e.g. 127.0.0.1:43123 or [::1]:43123
+  --token-file <path>         File containing a 64-character hex token
+  --instance-id <id>          Adapter instance ID
+  --data-dir <path>           Adapter state directory
+  --agent-dir <path>          Pi agent directory
+  --session-dir <path>        Pi session directory
+  --workspaces-json <json>    Array of workspaces with id, title, path, and
+                             read_peers, continue_peers, create_peers grants
+                             (each grant is an array of peer labels or "*")
+
+Optional serve options:
+  --pi-cli <path>             Explicit Pi CLI entry point
+  --pi-package <path>         Pi package entry point used for discovery
+  --provider <name>           Pi model provider
+  --model <id>                Pi model ID
+  --tools <names>             Comma-separated Pi tools to enable
+  -h, --help                 Show this help
+`;
+
 export function parseAddress(value: string): ServeAddress {
   let host: string;
   let portText: string;
@@ -315,10 +342,25 @@ function isMainModule(): boolean {
   return sameResolvedFile(process.argv[1] ?? '', fileURLToPath(import.meta.url));
 }
 
-if (isMainModule()) {
-  void runServe(parseServeArgs(process.argv.slice(2))).catch((error: unknown) => {
+async function main(argv: readonly string[]): Promise<void> {
+  const helpArgs = argv[0] === 'serve' ? argv.slice(1) : argv;
+  if (helpArgs.length === 1 && (helpArgs[0] === '--help' || helpArgs[0] === '-h')) {
+    process.stdout.write(USAGE);
+    return;
+  }
+  try {
+    await runServe(parseServeArgs(argv));
+  } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    process.stderr.write(`pi-rovewire: ${message}\n`);
+    const hint = argv[0] === 'serve' ? 'serve --help' : '--help';
+    const usage = error instanceof HostError && error.code === 'invalid_request'
+      ? ` (see pi-rovewire ${hint})`
+      : '';
+    process.stderr.write(`pi-rovewire: ${message.replace(/[\r\n\u2028\u2029]+/g, ' ')}${usage}\n`);
     process.exitCode = 1;
-  });
+  }
+}
+
+if (isMainModule()) {
+  void main(process.argv.slice(2));
 }
