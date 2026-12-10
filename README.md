@@ -13,8 +13,9 @@ contract and the `adapter_lifecycle_v1` Gateway lifecycle messages. The
 Gateway/Core side is implemented in the Rovewire runtime
 ([#253](https://github.com/Rovewire/Rovewire/pull/253) through
 [#257](https://github.com/Rovewire/Rovewire/pull/257)). A WSL-hosted real chain
-passed; Windows-native real-stack acceptance and package publication remain
-open. The loopback protocol in `src/protocol.ts` is still adapter-local, not a
+passed at the recorded run revisions; a current-main rerun and Windows-native
+real-stack acceptance remain open, and the package is unpublished. The loopback
+protocol in `src/protocol.ts` is still adapter-local, not a
 remote Hello contract.
 
 ## What works locally
