@@ -52,7 +52,7 @@ test('internal codes collapse onto the frozen wire spellings', () => {
   assert.equal(toWireCode('session_not_exclusive'), 'session_busy');
   assert.equal(toWireCode('backpressure'), 'session_busy');
   assert.equal(toWireCode('revoked'), 'grant_denied');
-  assert.equal(toWireCode('not_accepted'), 'grant_denied');
+  assert.equal(toWireCode('not_accepted'), 'execution_failed');
   assert.equal(toWireCode('invalid_profile'), 'invalid_request');
   assert.equal(toWireCode('adaptation_gap'), 'outcome_unknown');
   assert.equal(toWireCode('timeout'), 'execution_failed');
