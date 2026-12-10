@@ -6,11 +6,16 @@ discovers existing Pi sessions, opens them by native session ID, projects Pi
 transcript entries into Rovewire events, and submits serial turns through Pi's
 RPC mode.
 
-**Status: local-only `0.0.1`, not published.** The adapter runs as a library, a
-loopback TCP service, and a `pi-rovewire serve` process for a Gateway supervisor.
-It is **not** connected to a Rovewire Gateway, Core, or DSH, and the host-session
-wire capability it targets is still awaiting interface review. The local
-protocol in `src/protocol.ts` is adapter-local; it is not a frozen wire contract.
+**Status: connector `0.0.1`, not published.** The adapter runs as a library, a
+loopback TCP service, and a `pi-rovewire serve` process for the Rovewire Gateway
+supervisor. It implements the local subset of the reviewed `host_session_v1`
+contract and the `adapter_lifecycle_v1` Gateway lifecycle messages. The
+Gateway/Core side is implemented in the Rovewire runtime
+([#253](https://github.com/Rovewire/Rovewire/pull/253) through
+[#257](https://github.com/Rovewire/Rovewire/pull/257)). A WSL-hosted real chain
+passed; Windows-native real-stack acceptance and package publication remain
+open. The loopback protocol in `src/protocol.ts` is still adapter-local, not a
+remote Hello contract.
 
 ## What works locally
 
@@ -64,12 +69,16 @@ they drive them against a local mock provider. Everything else uses a fake
 runtime, a synthetic session file, or in-process projection. No DSH or Gateway
 end-to-end test exists.
 
-## What is not wired
+## What this package does not do
 
-- No Rovewire Gateway, Core, or DSH connection; no capability negotiation.
-- No `host_session_v1` (working name) wire implementation, Core binding, or
-  history-import operation.
-- No DSH UI end-to-end path and no cross-host session migration.
+- It does not open the remote Gateway connection itself. The Gateway attaches to
+  the local loopback connector and performs Hello/capability negotiation; this
+  package exposes the host operations and the local lifecycle contract.
+- It does not own Core binding, canonical cursors or history-import
+  deduplication. Those are implemented in the Rust Gateway/Core.
+- It does not provide a DSH UI. The DSH requester and sidebar are in
+  `dsh-Rovewire`; a Windows-native real-stack run is not recorded.
+- No cross-host session migration.
 - No token-level durable streaming: see [Security boundaries](#security-boundaries).
 - No remote peer authentication; the loopback service trusts the configured token
   and the `peer` string supplied in each frame.
@@ -276,8 +285,9 @@ model.
   ID, and the local replay log ensures a crash between delivery and
   acknowledgement cannot deliver the same ID twice. Recovery never calls
   `prompt` and never resubmits. The hook and sink in `src/recovery.ts` are
-  adapter-local scaffolding; there is no Gateway/Core consumer and no wire
-  contract.
+  adapter-local; the Gateway/Core host-session contract is implemented in the
+  Rovewire runtime. The default sink still writes a local replay log, so a
+  control-plane driver must supply its own sink for remote delivery.
 - **Cancellation scope.** `cancel` needs the Pi runtime held by the current
   service process and matching journal evidence. After a restart, or without
   `agent_settled.aborted`, it returns `unsupported_capability` or
@@ -298,23 +308,25 @@ model.
   Gateway configuration file, does not accept `secret_key`, and writes only
   diagnostics to stderr; stdout stays empty for the supervisor readiness frame.
 
-## Interface review status
+## Contract status
 
-The accompanying design note is marked **design complete; wire/Core change
-pending review**. No wire or Core contract change is implemented before that
-review.
+The optional `host_session_v1` contract is approved and implemented. The
+coordinator decisions are recorded in the Rovewire design note and the Gateway
+implementation.
 
-- The proposed capability is an optional, versioned host-session capability with
-  the working name `host_session_v1`. The name is an open decision, not a
-  commitment, and it must not be `dsh_session_v1`.
-- The local operations in this package are adapter-local scaffolding for that
-  proposal. They are not the reviewed wire contract.
-- Open decisions include: capability and operation names; whether busy uses an
-  existing error code or a new typed code; whether history import belongs to
-  Core or an adapter-owned side log; whether cancellation is in v1; the canonical
-  `step_id` derivation; and whether Pi reasoning text is published by default.
-- Old-peer compatibility depends on the capability remaining optional. Making it
-  required is not proposed.
+- The capability remains optional in Hello; `required` stays
+  `["native_api","session_pull"]`.
+- The gated operations are `host_describe`, `host_catalog`, `host_bind`,
+  `host_create_session`, `host_live` and `host_cancel`. Busy uses
+  `session_busy`; cancellation requires host abort evidence.
+- The local operations in this package map onto that contract. The loopback
+  envelope is not itself the remote wire.
+- `host_live` is in v1. Durable history remains final-only; transient deltas
+  are attempt-scoped hints and are never replayed.
+- No Attempt-scoped `step_id` is exposed. Pi reasoning text is not published by
+  default.
+- Old peers that do not select the capability remain compatible; the connector
+  reports the host as unavailable rather than synthesizing an empty catalog.
 
 ## Repository layout
 

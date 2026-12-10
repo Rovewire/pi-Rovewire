@@ -4,9 +4,9 @@ This document describes the modules in `src/`, the data flow between them, the
 durable state the adapter owns, and the gaps that are known at `0.0.1`.
 
 The reference design is the `dsh2pi` note `docs/design/dsh2pi-pi-host-adapter.md`
-in the Rovewire design workspace. It is marked **design complete; wire/Core
-change pending review**. This package implements a local adapter around that
-proposal; it does not implement the proposed wire capability.
+in the Rovewire design workspace. It is approved and implemented. This package
+implements the Pi connector and its local host operations; the Rust Gateway/Core
+host-session path is implemented in Rovewire #253–#257.
 
 ## Module responsibilities
 
@@ -96,8 +96,8 @@ directory. It does not write into Pi's global configuration.
 - The local loopback protocol implements the frozen `host_session_v1` subset:
   `describe`, `catalog`, `open` (`read`/`continue`), `create`, `read`,
   `submit`, `live`, `cancel`, `detail`, `lookup`, and the read-only `status`
-  diagnostic. It is still a local contract; there is no Gateway/Core transport
-  or Hello/capability negotiation.
+  diagnostic. It remains a local contract: the Gateway owns the remote transport
+  and Hello/capability negotiation, then attaches to this loopback service.
 - The local service accepts `adapter_lifecycle_v1` frames
   (`gateway_stopped`/`gateway_recovered`) before the request dispatch. The
   implementation is in `src/lifecycle.ts`; constants and types are exported
@@ -126,9 +126,10 @@ directory. It does not write into Pi's global configuration.
 - `detail` returns `{reference, content, digest}`; the reader verifies the
   SHA-256 digest. Internal error codes collapse onto the frozen wire set,
   including `session_busy`, `stale_cursor`, and `outcome_unknown`.
-- No Core-side native binding, idempotent history import, ingress deduplication,
-  or canonical cursor. History is re-projected from the session file on each
-  read; the outbox cursor is local only.
+- Core-side binding, idempotent history import, ingress deduplication and the
+  canonical cursor are implemented in the Rust Gateway/Core. This package
+  re-projects history from the session file on each read and keeps its outbox
+  cursor local.
 - `lookup` returns `null` for a missing record, matching `src/protocol.ts`.
 - `src/cli.ts` is only a supervisor spawn surface. It accepts the documented
   serve arguments and a token file; it does not read a Gateway config file,
@@ -152,10 +153,9 @@ directory. It does not write into Pi's global configuration.
   after that user entry. A proven receipt without terminal evidence is also
   `outcome_unknown`; it is never treated as retryable.
 - The default `LocalReplayLog` delivers each ingress ID at most once through an
-  exclusive marker under `stateDir/replay`. A future Gateway/Core driver can
-  pass its own `ReplaySink` to `recover()`, but no such consumer exists and no
-  wire capability is implemented. Without a consumer, replay means a durable
-  local file, not delivery to a remote peer.
+  exclusive marker under `stateDir/replay`. A Gateway/Core driver can pass its
+  own `ReplaySink` to `recover()`; this package's default sink writes a durable
+  local file rather than delivering to a remote peer.
 - Journal terminal states and outbox terminal outcomes are sticky. A late writer
   cannot replace them, and recovery leaves an already terminal request unchanged
   while still replaying any staged outbox event.
