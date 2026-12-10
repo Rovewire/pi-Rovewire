@@ -204,6 +204,7 @@ export class PiHostService {
   private readonly runtimeOpens = new Map<string, Promise<PiRuntime>>();
   private readonly runtimeProfiles = new Map<string, string>();
   private readonly leasedSessions = new Set<string>();
+  private readonly openFlights = new Map<string, Promise<OpenResult>>();
   private readonly createFlights = new Map<
     string,
     { fingerprint: string; promise: Promise<OpenResult> }
@@ -317,6 +318,21 @@ export class PiHostService {
   }
 
   async open(peer: string, request: OpenRequest): Promise<OpenResult> {
+    const key = request.native_session_id;
+    const previous = this.openFlights.get(key);
+    const work = (async () => {
+      await previous?.catch(() => undefined);
+      return this.openInner(peer, request);
+    })();
+    this.openFlights.set(key, work);
+    try {
+      return await work;
+    } finally {
+      if (this.openFlights.get(key) === work) this.openFlights.delete(key);
+    }
+  }
+
+  private async openInner(peer: string, request: OpenRequest): Promise<OpenResult> {
     const mode = request.mode ?? 'read';
     if (mode !== 'read' && mode !== 'continue') {
       throw new HostError('invalid_request', 'open mode must be read or continue');
@@ -337,6 +353,9 @@ export class PiHostService {
     }
     const sessionId = this.localSessionId(workspace.id, request.native_session_id);
     let binding = await this.loadBinding(sessionId);
+    if (mode === 'continue' && binding?.write_peer !== undefined && binding.write_peer !== peer) {
+      throw new HostError('grant_denied', 'another peer owns continuation of this session');
+    }
     if (!binding) {
       binding = {
         session_id: sessionId,
@@ -346,10 +365,8 @@ export class PiHostService {
         session_file: sessionPath,
         created_at: this.now().toISOString()
       };
-      await this.saveBinding(binding);
     } else if (!samePath(binding.session_file, sessionPath)) {
       binding.session_file = sessionPath;
-      await this.saveBinding(binding);
     }
     const runtime = this.runtimes.get(sessionId);
     let busy = false;
@@ -373,16 +390,12 @@ export class PiHostService {
       binding.native_head_position = projected.events.at(-1)?.native_position ?? 0;
       binding.import_started_at = this.now().toISOString();
       binding.imported_through = 0;
-      await this.saveBinding(binding);
     }
     let startPosition = binding.imported_through ?? 0;
     if (request.import_after !== undefined) {
       const position = this.parseImportToken(sessionId, request.import_after, startPosition);
       startPosition = Math.max(startPosition, position);
-      if (startPosition !== binding.imported_through) {
-        binding.imported_through = startPosition;
-        await this.saveBinding(binding);
-      }
+      binding.imported_through = startPosition;
     }
     const cutPosition = binding.native_head_position ?? 0;
     const requestedEntries =
@@ -396,7 +409,6 @@ export class PiHostService {
     if (page.length > 0) {
       binding.imported_through = page.at(-1)?.native_position ?? startPosition;
       binding.import_started_at ??= this.now().toISOString();
-      await this.saveBinding(binding);
     }
     if (mode === 'continue') {
       if (this.activeAttempts.has(sessionId)) {
@@ -411,11 +423,18 @@ export class PiHostService {
       }
       const attestation: LeaseAttestation = requested ?? 'adapter_created';
       await this.lease.acquire(sessionId, this.owner, attestation, this.config.leaseTtlMs);
-      this.leasedSessions.add(sessionId);
       binding.attestation = attestation;
       binding.write_peer = peer;
-      await this.saveBinding(binding);
     }
+    try {
+      await this.saveBinding(binding);
+    } catch (error) {
+      if (mode === 'continue' && !this.leasedSessions.has(sessionId)) {
+        await this.lease.release(sessionId, this.owner);
+      }
+      throw error;
+    }
+    if (mode === 'continue') this.leasedSessions.add(sessionId);
     const importedThrough = binding.imported_through ?? startPosition;
     const hasMore = importedThrough < cutPosition;
     const startedAt = binding.import_started_at ?? this.now().toISOString();
