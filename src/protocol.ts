@@ -1,8 +1,17 @@
 import type { AttemptOutcome, LiveEvent, ProjectedEvent, RequestRecord } from './types.js';
 
+export type HostInputKind = 'command' | 'file' | 'session';
+
+export interface HostInputCandidate {
+  id: string;
+  label: string;
+  description?: string;
+}
+
 export type HostSessionRequest =
   | { op: 'describe' }
   | { op: 'catalog' }
+  | { op: 'input_candidates'; session_id: string; kind: HostInputKind; query: string }
   | { op: 'status' }
   | {
       op: 'open';
@@ -99,6 +108,7 @@ export interface HostLive {
 
 export interface HostSessionResponseMap {
   describe: HostDescribe;
+  input_candidates: HostInputCandidate[];
   catalog: {
     workspaces: Array<{
       workspace_id: string;

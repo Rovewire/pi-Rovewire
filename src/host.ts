@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { isAbsolute, join, resolve } from 'node:path';
-import { canonicalJson, oneLine, safeLabel, sha256Hex } from './canonical.js';
+import { boundedText, canonicalJson, oneLine, safeLabel, sha256Hex } from './canonical.js';
 import { decodeCheckpoint, encodeCheckpoint } from './checkpoints.js';
 import { HostError, asHostError } from './errors.js';
 import { RequestJournal } from './journal.js';
@@ -28,7 +28,8 @@ import {
   toSummary
 } from './pi/discovery.js';
 import { RpcPiRuntime, type OpenRuntimeOptions, type PiRuntime, type RuntimeFactory } from './pi/runtime.js';
-import type { HostDescribe, HostLive, HostLiveFrame, PiRuntimeStatus } from './protocol.js';
+import type { HostDescribe, HostInputCandidate, HostInputKind, HostLive, HostLiveFrame, PiRuntimeStatus } from './protocol.js';
+import { fileCandidates, resolveReferences } from './pi/references.js';
 import { atomicWrite, ensureDir, readJson } from './store.js';
 import type {
   AttemptOutcome,
@@ -65,6 +66,7 @@ export interface PiHostConfig {
   model?: string;
   thinking?: string;
   tools?: string[];
+  extensionPaths?: string[];
   publishReasoning?: boolean;
   leaseTtlMs?: number;
   runtimeFactory?: RuntimeFactory;
@@ -284,12 +286,44 @@ export class PiHostService {
     return { workspaces, sessions };
   }
 
+  async inputCandidates(peer: string, sessionId: string, kind: HostInputKind, query: string): Promise<HostInputCandidate[]> {
+    if (typeof sessionId !== 'string' || typeof query !== 'string' ||
+        Buffer.byteLength(query) > 512 || /[\u0000-\u001f\u007f]/.test(query) ||
+        (kind !== 'command' && kind !== 'file' && kind !== 'session')) {
+      throw new HostError('invalid_request', 'invalid input query');
+    }
+    const binding = await this.requireBinding(peer, sessionId);
+    const workspace = this.workspaceById(binding.workspace_id);
+    if (!this.canContinue(peer, workspace) || binding.write_peer !== peer) {
+      throw new HostError('grant_denied', 'input discovery requires a write binding');
+    }
+    const search = query.toLowerCase();
+    if (kind === 'file') return fileCandidates(workspace.path, search);
+    if (kind === 'session') {
+      const sessions = await listSessions(workspace.path, this.config.sessionDir, this.config.piPackageEntry);
+      return sessions.filter((session) => session.id !== binding.native_session_id)
+        .map((session) => ({ id: session.id, label: sanitizeTitle(session.name || session.firstMessage || session.id) || session.id }))
+        .filter((candidate) => candidate.label.toLowerCase().includes(search) || candidate.id.toLowerCase().includes(search))
+        .slice(0, 50);
+    }
+    await this.ensureWriteLease(binding);
+    const profile = this.parseProfile(binding.profile ? canonicalJson(binding.profile) : undefined, workspace.id);
+    const runtime = await this.ensureRuntime(binding, profile.profile, profile.digest);
+    const commands = await runtime.commands?.() ?? [];
+    return commands.filter((command) => command.name.toLowerCase().includes(search)).slice(0, 50)
+      .map((command) => ({
+        id: command.name,
+        label: command.name,
+        ...(command.description ? { description: oneLine(command.description, 256) } : {})
+      }));
+  }
+
   describe(): HostDescribe {
     return {
       instance_id: this.instanceId,
       host_ref: this.hostRef,
       display_name: this.displayName,
-      operations: ['catalog', 'open', 'create', 'read', 'submit', 'live', 'cancel', 'detail', 'lookup'],
+      operations: ['catalog', 'open', 'create', 'read', 'submit', 'live', 'cancel', 'detail', 'lookup', 'input_candidates'],
       constraints: {
         import: {
           max_entries: IMPORT_MAX_ENTRIES,
@@ -788,7 +822,7 @@ export class PiHostService {
     if (!prompt || Buffer.byteLength(prompt, 'utf8') > 64 * 1024) {
       throw new HostError('invalid_request', 'prompt is empty or too large');
     }
-    if (detectTypedInteraction(prompt)) {
+    if (unsupportedInteraction(prompt)) {
       throw new HostError(
         'unsupported_capability',
         'typed slash, @reference, or attachment input is unsupported; send plain prompt text'
@@ -844,17 +878,7 @@ export class PiHostService {
       return this.fromRecord(existing);
     }
 
-    await this.lease.assertOwned(sessionId, this.owner).catch(async () => {
-      const adopt = binding.attestation;
-      if (!adopt) {
-        throw new HostError(
-          'session_not_exclusive',
-          'submit requires an adapter-owned lease or a recorded write open'
-        );
-      }
-      await this.lease.acquire(sessionId, this.owner, adopt, this.config.leaseTtlMs);
-      this.leasedSessions.add(sessionId);
-    });
+    await this.ensureWriteLease(binding);
 
     const begun = await this.journal.begin(beginRequest);
     if (!begun.created) return this.fromRecord(begun.record);
@@ -875,6 +899,9 @@ export class PiHostService {
     this.activeAttempts.set(sessionId, attemptId);
 
     let promptAttempted = false;
+    const command = /^\/([^\s]+)/.exec(prompt.trimStart())?.[1];
+    const notifications: string[] = [];
+    let stopNotifications: (() => void) | undefined;
     try {
       const runtime = await this.ensureRuntime(binding, profile.profile, profile.digest);
       const state = await runtime.state();
@@ -891,6 +918,14 @@ export class PiHostService {
         );
       }
 
+      if (command && !(await runtime.commands?.())?.some((entry) => entry.name === command)) {
+        throw new HostError('unsupported_capability', 'Pi does not offer this command in the current session');
+      }
+      const resolvedPrompt = await resolveReferences(prompt, {
+        workspace: workspace.path, sessionDir: this.config.sessionDir,
+        nativeSessionId: binding.native_session_id, packageEntry: this.config.piPackageEntry,
+        canRead: this.canRead(peer, workspace)
+      });
       const before = await runtime.entries();
       const baselineEntryId = before.entries.at(-1)?.id;
       const beforeProjection = projectSession(selectActiveBranch(before.entries, before.leafId), {
@@ -908,15 +943,34 @@ export class PiHostService {
       });
       const settleBaseline = runtime.settlementCount();
       this.attemptSettleBaselines.set(sessionId, settleBaseline);
-      const settledPromise = runtime.waitForSettled(60_000, settleBaseline);
-      settledPromise.catch(() => undefined);
-      promptAttempted = true;
-      const accepted = await runtime.prompt(prompt);
-      if (accepted.disposition === 'handled') {
-        const unknown = await this.updateJournal(record, { state: 'outcome_unknown' });
-        return this.fromRecord(unknown);
+      let notificationFailed = false;
+      if (command) {
+        stopNotifications = runtime.onEvent((event) => {
+          if (event.type !== 'extension_ui_request' || event.method !== 'notify') return;
+          if (event.notifyType === 'error') notificationFailed = true;
+          if (typeof event.message === 'string' && notifications.length < 16) {
+            notifications.push(boundedText(event.message.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, ''), 1024));
+          }
+        });
       }
-      const settled = await settledPromise;
+      promptAttempted = true;
+      const accepted = await runtime.prompt(command ? resolvedPrompt.trimStart() : resolvedPrompt);
+      if (accepted.disposition === 'handled') {
+        if (!command) {
+          const unknown = await this.updateJournal(record, { state: 'outcome_unknown' });
+          return this.fromRecord(unknown);
+        }
+        const commandResult: ProjectedEvent = {
+          native_entry_id: attemptId + ':command',
+          native_position: baselineCursor + 1,
+          event: { type: 'agent_output', text: notifications.filter(Boolean).join('\n') || 'Pi handled /' + command }
+        };
+        const state = notificationFailed ? 'failed' : 'completed';
+        const updated = await this.updateJournal(record, { state, command_result: commandResult });
+        await this.outbox.markTerminal(attemptId, state);
+        return this.fromRecord(updated);
+      }
+      const settled = await runtime.waitForSettled(60_000, settleBaseline);
 
       const after = await runtime.entries();
       const afterProjection = projectSession(selectActiveBranch(after.entries, after.leafId), {
@@ -1003,6 +1057,7 @@ export class PiHostService {
       }
       throw host;
     } finally {
+      stopNotifications?.();
       if (this.activeAttempts.get(sessionId) === attemptId) {
         this.activeAttempts.delete(sessionId);
         this.attemptSettleBaselines.delete(sessionId);
@@ -1299,6 +1354,21 @@ export class PiHostService {
     }
   }
 
+  private async ensureWriteLease(binding: Binding): Promise<void> {
+    const sessionId = binding.session_id;
+    await this.lease.assertOwned(sessionId, this.owner).catch(async () => {
+      const adopt = binding.attestation;
+      if (!adopt) {
+        throw new HostError(
+          'session_not_exclusive',
+          'submit requires an adapter-owned lease or a recorded write open'
+        );
+      }
+      await this.lease.acquire(sessionId, this.owner, adopt, this.config.leaseTtlMs);
+      this.leasedSessions.add(sessionId);
+    });
+  }
+
   private async ensureRuntime(
     binding: Binding,
     profile: PiAgentProfile,
@@ -1375,6 +1445,7 @@ export class PiHostService {
     }
     const open: OpenRuntimeOptions = {
       piCli: this.config.piCli,
+      ...(this.config.extensionPaths ? { extensionPaths: this.config.extensionPaths } : {}),
       workspace: options.workspace,
       agentDir: this.config.agentDir,
       sessionDir: this.config.sessionDir,
@@ -1692,7 +1763,7 @@ export class PiHostService {
       attempt_id: record.attempt_id ?? '',
       state: record.state,
       cursor: record.cursor ?? 0,
-      events: [],
+      events: record.command_result ? [record.command_result] : [],
       gaps: [],
       ...(outcome ? { outcome } : {})
     };
@@ -1741,12 +1812,8 @@ function mapOutcome(outcome: AttemptOutcome): RequestRecord['state'] {
   }
 }
 
-function detectTypedInteraction(prompt: string): boolean {
+function unsupportedInteraction(prompt: string): boolean {
   const trimmed = prompt.trimStart();
-  // A typed interaction capability is out of scope for v1: unknown slash
-  // commands, @references, and attachments must never be smuggled in as prompt
-  // text. Ordinary prose that merely contains '@' is still a plain prompt.
-  if (/^\/[A-Za-z0-9][A-Za-z0-9_:-]*(\s|$)/.test(trimmed)) return true;
   if (/^@[A-Za-z0-9_.:/-]+(\s|$)/.test(trimmed)) return true;
   if (/\[attachment[:=]|<attachment\b|\[file:/i.test(prompt)) return true;
   return false;

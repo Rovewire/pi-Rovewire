@@ -143,6 +143,19 @@ export class PiRpcProcess extends EventEmitter {
     return () => this.off('event', listener);
   }
 
+  async getCommands(): Promise<import('./runtime.js').PiCommand[]> {
+    const data = await this.command({ type: 'get_commands' }, 15000) as { commands?: unknown };
+    if (!Array.isArray(data?.commands)) throw new HostError('execution_failed', 'Pi returned no command directory');
+    return data.commands.flatMap((command: { name?: unknown; description?: unknown } | null) =>
+      typeof command?.name === 'string' && /^[A-Za-z0-9][A-Za-z0-9_:/.-]{0,127}$/.test(command.name)
+        ? [{
+            name: command.name,
+            ...(typeof command.description === 'string' ? { description: command.description } : {})
+          }]
+        : []
+    );
+  }
+
   async getState(timeoutMs = 15000): Promise<PiSessionState> {
     const data = await this.command({ type: 'get_state' }, timeoutMs);
     if (!data || typeof data !== 'object') throw new HostError('execution_failed', 'Pi returned no state');

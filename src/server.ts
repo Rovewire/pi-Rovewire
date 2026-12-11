@@ -196,6 +196,8 @@ export class LocalHostServer {
     switch (request.op) {
       case 'describe':
         return this.options.host.describe();
+      case 'input_candidates':
+        return this.options.host.inputCandidates(peer, request.session_id, request.kind, request.query);
       case 'catalog':
         return this.options.host.catalog(peer);
       case 'open':

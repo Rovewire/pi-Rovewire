@@ -5,6 +5,7 @@ import type { PiRpcRecord, PiSessionEntry, PiSessionState } from '../types.js';
 import { PiRpcProcess, type PiProcessOptions } from './rpc.js';
 
 export interface PiRuntime {
+  commands?(): Promise<PiCommand[]>;
   state(): Promise<PiSessionState>;
   entries(since?: string): Promise<{ entries: PiSessionEntry[]; leafId: string | null }>;
   prompt(message: string): Promise<{ disposition: string }>;
@@ -18,6 +19,11 @@ export interface PiRuntime {
   nativeSessionId(): Promise<string>;
 }
 
+export interface PiCommand {
+  name: string;
+  description?: string;
+}
+
 export interface OpenRuntimeOptions {
   piCli: string;
   workspace: string;
@@ -29,6 +35,7 @@ export interface OpenRuntimeOptions {
   model?: string;
   thinking?: string;
   tools?: string[];
+  extensionPaths?: string[];
   env?: Record<string, string>;
 }
 
@@ -58,6 +65,7 @@ export class RpcPiRuntime implements PiRuntime {
       ...(options.model ? { model: options.model } : {}),
       ...(options.thinking ? { thinking: options.thinking } : {}),
       ...(options.tools ? { tools: options.tools } : {}),
+      ...(options.extensionPaths ? { extraArgs: options.extensionPaths.flatMap((path) => ['--extension', path]) } : {}),
       ...(options.env ? { env: options.env } : {})
     };
     const process = new PiRpcProcess(processOptions);
@@ -72,6 +80,10 @@ export class RpcPiRuntime implements PiRuntime {
         `Pi failed to start with piCli ${options.piCli}: ${asHostError(error).message}`
       );
     }
+  }
+
+  commands(): Promise<PiCommand[]> {
+    return this.process.getCommands();
   }
 
   state(): Promise<PiSessionState> {

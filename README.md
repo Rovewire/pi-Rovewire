@@ -309,6 +309,25 @@ model.
   Gateway configuration file, does not accept `secret_key`, and writes only
   diagnostics to stderr; stdout stays empty for the supervisor readiness frame.
 
+### Remote composer input
+
+The adapter queries the bound Pi RPC runtime with `get_commands` and validates
+a selected slash name again when the turn starts. To expose trusted Pi
+extension commands, pass `--extensions-json` with a JSON array of absolute
+extension paths to `pi-rovewire serve`. Pi still disables automatic extension,
+skill, and template discovery. The RPC command directory lists the commands
+available in the isolated runtime. Command notifications are returned as turn
+output. Commands that require interactive Pi dialogs need a Pi UI.
+
+The file picker searches registered workspace files by relative path. It skips
+hidden paths, links, and common build and dependency directories. The
+conversation picker lists other Pi sessions in the same workspace. At submit,
+the adapter reads UTF-8 file text and active-branch conversation text as a
+point-in-time snapshot. A turn accepts up to five distinct references and
+64 KiB of combined input. Original reference contents are stored in Pi's native
+prompt. Imported conversation history displays the prompt with readable
+references and omits the expanded reference block.
+
 ## Contract status
 
 The optional `host_session_v1` contract is approved and implemented. The
