@@ -86,7 +86,9 @@ test('serve arguments parse the Gateway supervisor contract', () => {
     '--model',
     'model-a',
     '--tools',
-    'read,bash'
+    'read,bash',
+    '--publish-live-reasoning',
+    'true'
   ]);
   assert.deepEqual(parsed.address, { host: '127.0.0.1', port: 43123 });
   assert.equal(parsed.tokenFile, 'token.txt');
@@ -103,6 +105,7 @@ test('serve arguments parse the Gateway supervisor contract', () => {
   assert.equal(parsed.provider, 'local');
   assert.equal(parsed.model, 'model-a');
   assert.deepEqual(parsed.tools, ['read', 'bash']);
+  assert.equal(parsed.publishLiveReasoning, true);
   assert.equal(parsed.address.port, 43123);
 });
 

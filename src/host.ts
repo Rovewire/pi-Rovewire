@@ -66,6 +66,7 @@ export interface PiHostConfig {
   thinking?: string;
   tools?: string[];
   publishReasoning?: boolean;
+  publishLiveReasoning?: boolean;
   leaseTtlMs?: number;
   runtimeFactory?: RuntimeFactory;
   now?: () => Date;
@@ -191,7 +192,7 @@ export class PiHostService {
   private readonly runtimes = new Map<string, PiRuntime>();
   private readonly liveHints = new Map<string, LiveEvent[]>();
   private readonly liveFrames = new Map<string, BufferedLive[]>();
-  private readonly liveSequences = new Map<string, number>();
+  private liveSequence = 0;
   private readonly unsubscribers = new Map<string, () => void>();
   private readonly exitUnsubscribers = new Map<string, () => void>();
   private readonly journal: RequestJournal;
@@ -722,25 +723,26 @@ export class PiHostService {
     const frames: HostLiveFrame[] = [];
     // The numeric sequence is adapter-internal; the wire carries only the opaque
     // encoded checkpoint on both each frame and the resume token.
-    let lastCheckpoint = after;
     for (const frame of page) {
       const kind = liveKind(frame.event);
       if (!kind) continue;
-      lastCheckpoint = frame.checkpoint;
+      const text = frame.event.text ?? (frame.event.tool_call_id ? frame.event.name : undefined);
       frames.push({
         kind,
         attempt_id: frame.attempt_id,
         ...(frame.event.tool_call_id ? { tool_call_id: frame.event.tool_call_id } : {}),
         native_checkpoint: encodeCheckpoint(frame.checkpoint),
         transient: true,
-        ...(frame.event.text !== undefined ? { text: frame.event.text } : {}),
+        ...(text !== undefined ? { text } : {}),
         ...(frame.event.status ? { status: frame.event.status } : {}),
         ...(frame.event.outcome ? { outcome: frame.event.outcome } : {})
       });
     }
+    // Advance across internal events even when a page contains no public frame.
+    const lastCheckpoint = page.at(-1)?.checkpoint;
     return {
       frames,
-      ...(frames.length > 0
+      ...(lastCheckpoint !== undefined
         ? { next_live_checkpoint: encodeCheckpoint(lastCheckpoint) }
         : {}),
       has_more: page.length < readable.length
@@ -1412,11 +1414,10 @@ export class PiHostService {
     this.runtimes.set(sessionId, runtime);
     this.liveHints.set(sessionId, []);
     this.liveFrames.set(sessionId, []);
-    this.liveSequences.set(sessionId, 0);
     if (profileDigest) this.runtimeProfiles.set(sessionId, profileDigest);
     const unsubscribe = runtime.onEvent((record) => {
       const event = projectLive(record, Date.now(), {
-        publishReasoning: this.config.publishReasoning === true
+        publishReasoning: this.config.publishLiveReasoning === true || this.config.publishReasoning === true
       });
       if (!event) return;
       const buffer = this.liveHints.get(sessionId) ?? [];
@@ -1425,8 +1426,8 @@ export class PiHostService {
       this.liveHints.set(sessionId, buffer);
       // Ephemeral frames are kept in memory only: they never touch the journal,
       // the outbox, or any durable cursor, so losing them cannot fail a turn.
-      const checkpoint = (this.liveSequences.get(sessionId) ?? 0) + 1;
-      this.liveSequences.set(sessionId, checkpoint);
+      // A replacement Pi child must advance past the old child's checkpoints.
+      const checkpoint = ++this.liveSequence;
       const frames = this.liveFrames.get(sessionId) ?? [];
       frames.push({
         checkpoint,
@@ -1456,7 +1457,6 @@ export class PiHostService {
       this.runtimeProfiles.delete(sessionId);
       this.liveHints.delete(sessionId);
       this.liveFrames.delete(sessionId);
-      this.liveSequences.delete(sessionId);
     }
   }
 

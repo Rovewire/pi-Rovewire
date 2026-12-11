@@ -71,9 +71,10 @@ function hostError(code: HostErrorCode) {
 
 async function startContract(
   env: TestEnvironment,
-  factory: FakeRuntimeFactory
+  factory: FakeRuntimeFactory,
+  publishLiveReasoning = false
 ): Promise<{ host: PiHostService; server: LocalHostServer; port: number }> {
-  const host = hostFor(env, factory);
+  const host = new PiHostService({ ...configFor(env, factory), publishLiveReasoning });
   const server = new LocalHostServer({ host, token: TOKEN });
   const address = await server.listen();
   return { host, server, port: address.port };
@@ -663,7 +664,7 @@ test('unsupported typed interaction input is rejected as plain prompt text', { s
 test('live frames are ephemeral and never enter the durable read', { skip: needsPi }, async (t) => {
   const env = await createTestEnvironment();
   const factory = new FakeRuntimeFactory({ sessionId: env.sessionId, entries: [] });
-  const { host, server, port } = await startContract(env, factory);
+  const { host, server, port } = await startContract(env, factory, true);
   t.after(async () => {
     await server.close();
     await host.close();
@@ -699,6 +700,10 @@ test('live frames are ephemeral and never enter the durable read', { skip: needs
   runtime.emit({
     type: 'message_update',
     assistantMessageEvent: { type: 'text_delta', delta: 'EPHEMERAL_DELTA' }
+  });
+  runtime.emit({
+    type: 'message_update',
+    assistantMessageEvent: { type: 'thinking_delta', delta: 'EPHEMERAL_REASONING' }
   });
   runtime.emit({
     type: 'tool_execution_start',
@@ -747,14 +752,17 @@ test('live frames are ephemeral and never enter the durable read', { skip: needs
   assert.ok(text);
   assert.equal(text.transient, true);
   assert.equal(text.text, 'EPHEMERAL_DELTA');
+  assert.equal(live.frames.find((frame) => frame.kind === 'thinking_delta')?.text, 'EPHEMERAL_REASONING');
   const toolStart = live.frames.find((frame) => frame.kind === 'tool_started');
   assert.ok(toolStart);
   assert.equal(toolStart.tool_call_id, 'live-tool-call');
   assert.equal(toolStart.status, 'running');
+  assert.equal(toolStart.text, 'read');
 
   const durable = await alice.read(created.binding_id, 0, 64);
   assert.deepEqual(durable.events, []);
   assert.equal(JSON.stringify(durable.events).includes('EPHEMERAL_DELTA'), false);
+  assert.equal(JSON.stringify(durable.events).includes('EPHEMERAL_REASONING'), false);
 
   // A checkpoint past the buffered frames yields nothing; frames are never replayed
   // as durable history.

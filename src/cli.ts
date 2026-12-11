@@ -28,6 +28,7 @@ export interface ServeOptions {
   provider?: string;
   model?: string;
   tools?: string[];
+  publishLiveReasoning?: boolean;
 }
 
 export interface RunningServe {
@@ -51,7 +52,8 @@ const VALUE_FLAGS = new Set([
   '--pi-package',
   '--provider',
   '--model',
-  '--tools'
+  '--tools',
+  '--publish-live-reasoning'
 ]);
 
 const USAGE = `Usage:
@@ -78,6 +80,8 @@ Optional serve options:
   --provider <name>           Pi model provider
   --model <id>                Pi model ID
   --tools <names>             Comma-separated Pi tools to enable
+  --publish-live-reasoning <true|false>
+                             Share transient thinking with authorized readers (default false)
   -h, --help                 Show this help
 `;
 
@@ -194,6 +198,10 @@ export function parseServeArgs(argv: readonly string[]): ServeOptions {
   const piPackage = values.get('--pi-package');
   const provider = values.get('--provider');
   const model = values.get('--model');
+  const liveReasoning = values.get('--publish-live-reasoning');
+  if (liveReasoning !== undefined && liveReasoning !== 'true' && liveReasoning !== 'false') {
+    throw new HostError('invalid_request', '--publish-live-reasoning must be true or false');
+  }
   return {
     address: parseAddress(required('--address')),
     tokenFile: required('--token-file'),
@@ -206,7 +214,8 @@ export function parseServeArgs(argv: readonly string[]): ServeOptions {
     ...(piPackage ? { piPackage } : {}),
     ...(provider ? { provider } : {}),
     ...(model ? { model } : {}),
-    ...(tools ? { tools } : {})
+    ...(tools ? { tools } : {}),
+    ...(liveReasoning === undefined ? {} : { publishLiveReasoning: liveReasoning === 'true' })
   };
 }
 
@@ -240,6 +249,7 @@ export async function startServe(options: ServeOptions): Promise<RunningServe> {
     stateDir: options.dataDir,
     piCli: defaultPiCli(options),
     instanceId: options.instanceId,
+    publishLiveReasoning: options.publishLiveReasoning === true,
     ...(options.piPackage ? { piPackageEntry: options.piPackage } : {}),
     ...(options.provider ? { provider: options.provider } : {}),
     ...(options.model ? { model: options.model } : {}),
