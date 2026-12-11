@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { dirname, extname, join, resolve } from 'node:path';
+import { dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isSafeId } from './canonical.js';
 import { HostError } from './errors.js';
@@ -28,6 +28,7 @@ export interface ServeOptions {
   provider?: string;
   model?: string;
   tools?: string[];
+  extensionPaths?: string[];
 }
 
 export interface RunningServe {
@@ -51,8 +52,37 @@ const VALUE_FLAGS = new Set([
   '--pi-package',
   '--provider',
   '--model',
-  '--tools'
+  '--tools',
+  '--extensions-json'
 ]);
+
+const USAGE = `Usage:
+  pi-rovewire --help
+  pi-rovewire serve [options]
+  pi-rovewire serve --help
+
+Start a local Pi host adapter for the Rovewire Gateway.
+
+Required serve options:
+  --address <host:port>       Loopback listener, e.g. 127.0.0.1:43123 or [::1]:43123
+  --token-file <path>         File containing a 64-character hex token
+  --instance-id <id>          Adapter instance ID
+  --data-dir <path>           Adapter state directory
+  --agent-dir <path>          Pi agent directory
+  --session-dir <path>        Pi session directory
+  --workspaces-json <json>    Array of workspaces with id, title, path, and
+                             read_peers, continue_peers, create_peers grants
+                             (each grant is an array of peer labels or "*")
+
+Optional serve options:
+  --pi-cli <path>             Explicit Pi CLI entry point
+  --pi-package <path>         Pi package entry point used for discovery
+  --provider <name>           Pi model provider
+  --model <id>                Pi model ID
+  --tools <names>             Comma-separated Pi tools to enable
+  --extensions-json <json>   Array of absolute paths to operator-approved Pi extensions
+  -h, --help                 Show this help
+`;
 
 export function parseAddress(value: string): ServeAddress {
   let host: string;
@@ -127,6 +157,20 @@ export function parseWorkspacesJson(value: string): WorkspaceConfig[] {
   });
 }
 
+function parseExtensionPaths(value: string | undefined): string[] | undefined {
+  if (value === undefined) return undefined;
+  try {
+    const paths: unknown = JSON.parse(value);
+    if (Array.isArray(paths) && paths.length <= 32 &&
+        paths.every((path: unknown) => typeof path === 'string' && isAbsolute(path) && !path.includes('\0'))) {
+      return paths;
+    }
+  } catch {
+    // Report the argument error consistently for malformed JSON and paths.
+  }
+  throw new HostError('invalid_request', '--extensions-json must list up to 32 absolute paths');
+}
+
 export function parseServeArgs(argv: readonly string[]): ServeOptions {
   if (argv[0] !== 'serve') {
     throw new HostError('invalid_request', 'expected the "serve" command');
@@ -165,6 +209,7 @@ export function parseServeArgs(argv: readonly string[]): ServeOptions {
     .filter((tool) => tool.length > 0);
   const piCli = values.get('--pi-cli');
   const piPackage = values.get('--pi-package');
+  const extensionPaths = parseExtensionPaths(values.get('--extensions-json'));
   const provider = values.get('--provider');
   const model = values.get('--model');
   return {
@@ -179,7 +224,8 @@ export function parseServeArgs(argv: readonly string[]): ServeOptions {
     ...(piPackage ? { piPackage } : {}),
     ...(provider ? { provider } : {}),
     ...(model ? { model } : {}),
-    ...(tools ? { tools } : {})
+    ...(tools ? { tools } : {}),
+    ...(extensionPaths ? { extensionPaths } : {})
   };
 }
 
@@ -216,7 +262,8 @@ export async function startServe(options: ServeOptions): Promise<RunningServe> {
     ...(options.piPackage ? { piPackageEntry: options.piPackage } : {}),
     ...(options.provider ? { provider: options.provider } : {}),
     ...(options.model ? { model: options.model } : {}),
-    ...(options.tools ? { tools: options.tools } : {})
+    ...(options.tools ? { tools: options.tools } : {}),
+    ...(options.extensionPaths ? { extensionPaths: options.extensionPaths } : {})
   };
   const host = new PiHostService(config);
   const server = new LocalHostServer({
@@ -315,10 +362,25 @@ function isMainModule(): boolean {
   return sameResolvedFile(process.argv[1] ?? '', fileURLToPath(import.meta.url));
 }
 
-if (isMainModule()) {
-  void runServe(parseServeArgs(process.argv.slice(2))).catch((error: unknown) => {
+async function main(argv: readonly string[]): Promise<void> {
+  const helpArgs = argv[0] === 'serve' ? argv.slice(1) : argv;
+  if (helpArgs.length === 1 && (helpArgs[0] === '--help' || helpArgs[0] === '-h')) {
+    process.stdout.write(USAGE);
+    return;
+  }
+  try {
+    await runServe(parseServeArgs(argv));
+  } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    process.stderr.write(`pi-rovewire: ${message}\n`);
+    const hint = argv[0] === 'serve' ? 'serve --help' : '--help';
+    const usage = error instanceof HostError && error.code === 'invalid_request'
+      ? ` (see pi-rovewire ${hint})`
+      : '';
+    process.stderr.write(`pi-rovewire: ${message.replace(/[\r\n\u2028\u2029]+/g, ' ')}${usage}\n`);
     process.exitCode = 1;
-  });
+  }
+}
+
+if (isMainModule()) {
+  void main(process.argv.slice(2));
 }

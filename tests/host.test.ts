@@ -586,7 +586,14 @@ test(
       host.submit('bob', writeOpen.sessionId, 'bob-write-3', 'must not execute', undefined),
       hostError('session_not_exclusive')
     );
-    assert.equal(factory.promptCount, 0);
+    await assert.rejects(
+      openSession(host, env, 'bob', 'continue'),
+      hostError('grant_denied')
+    );
+    const replay = await openSession(host, env, 'alice', 'continue');
+    assert.equal(replay.sessionId, writeOpen.sessionId);
+    await host.submit('alice', writeOpen.sessionId, 'alice-write', 'still executable', undefined);
+    assert.equal(factory.promptCount, 1);
   }
 );
 

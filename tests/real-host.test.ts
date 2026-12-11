@@ -94,7 +94,7 @@ test(
                 id: MODEL_ID,
                 name: 'DSH2PI Mock',
                 reasoning: false,
-                input: ['text'],
+                input: ['text', 'image'],
                 cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
                 contextWindow: 128000,
                 maxTokens: 4096
@@ -204,16 +204,36 @@ test(
     assert.equal(importedJson.includes('system prompt'), false);
     assert.equal(importedJson.includes('You are Pi'), false);
 
+    const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMwqLgEAAJWAXtCQbGjAAAAAElFTkSuQmCC', 'base64');
+    const attachmentsDir = join(stateDir, 'turn-attachments');
+    await mkdir(attachmentsDir);
+    const imagePath = join(attachmentsDir, 'test.png');
+    await writeFile(imagePath, image);
+    const imageRef = { path: imagePath, sha256: createHash('sha256').update(image).digest('hex'),
+      bytes: image.length, media_type: 'image/png', name: 'test.png' };
+    const note = Buffer.from('ATTACHMENT_TEXT_FROM_VERIFIED_DISK');
+    const notePath = join(attachmentsDir, 'note.txt');
+    await writeFile(notePath, note);
+    const noteRef = { path: notePath, sha256: createHash('sha256').update(note).digest('hex'),
+      bytes: note.length, media_type: 'application/octet-stream', name: 'note.txt' };
+
     // Two serial submissions persist in the original native session.
     const first = await host.submit(
       'desktop',
       opened.session_id,
       'dsh2pi-request-1',
       `${FIRST_MARKER} A4_FIRST continue in the original session`,
-      undefined
+      undefined,
+      [imageRef, noteRef]
     );
     assert.equal(first.outcome, 'completed');
     assert.equal(first.state, 'completed');
+    assert.ok(mock.requests.some(request => /data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+/.test(JSON.stringify(request.body))),
+      'the real Pi RPC passes the image to the local model provider');
+    assert.ok(mock.requests.some(request => JSON.stringify(request.body).includes(note.toString())),
+      'the real Pi RPC includes verified UTF-8 attachment text');
+    const projectedAfterFirst = await host.read('desktop', opened.session_id, 0, 256);
+    assert.doesNotMatch(JSON.stringify(projectedAfterFirst.events), /ATTACHMENT_TEXT_FROM_VERIFIED_DISK/);
     const second = await host.submit(
       'desktop',
       opened.session_id,
@@ -270,12 +290,17 @@ test(
 
     // A lost receipt is retried by request ID without a second execution.
     const requestsBeforeRetry = mock.requestCount;
+    await assert.rejects(host.submit(
+      'desktop', opened.session_id, 'dsh2pi-request-1',
+      `${FIRST_MARKER} A4_FIRST continue in the original session`, undefined
+    ), { code: 'conflict' });
     const retried = await host.submit(
       'desktop',
       opened.session_id,
       'dsh2pi-request-1',
       `${FIRST_MARKER} A4_FIRST continue in the original session`,
-      undefined
+      undefined,
+      [imageRef, noteRef]
     );
     assert.equal(retried.attempt_id, first.attempt_id);
     assert.equal(mock.requestCount, requestsBeforeRetry);

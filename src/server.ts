@@ -196,6 +196,8 @@ export class LocalHostServer {
     switch (request.op) {
       case 'describe':
         return this.options.host.describe();
+      case 'input_candidates':
+        return this.options.host.inputCandidates(peer, request.session_id, request.kind, request.query);
       case 'catalog':
         return this.options.host.catalog(peer);
       case 'open':
@@ -204,7 +206,13 @@ export class LocalHostServer {
         return this.create(peer, request);
       case 'read':
         return this.read(peer, request);
+      case 'submit_attached':
+        if (!Array.isArray(request.attachments) || request.attachments.length === 0) {
+          throw new HostError('invalid_request', 'An attachment manifest is required');
+        }
+        return this.submit(peer, request);
       case 'submit':
+        if ('attachments' in request) throw new HostError('invalid_request', 'Use submit_attached for attachments');
         return this.submit(peer, request);
       case 'live':
         return this.live(peer, request);
@@ -233,7 +241,7 @@ export class LocalHostServer {
       binding_id: opened.session_id,
       workspace_id: opened.workspace_id,
       native_session_id: opened.native_session_id,
-      native_head: opened.native_head,
+      ...(opened.native_head ? { native_head: opened.native_head } : {}),
       imported_through: encodeCheckpoint(opened.imported_through),
       has_more: opened.has_more,
       ...(opened.next_import_after ? { next_import_after: opened.next_import_after } : {}),
@@ -253,7 +261,7 @@ export class LocalHostServer {
       binding_id: opened.session_id,
       workspace_id: opened.workspace_id,
       native_session_id: opened.native_session_id,
-      native_head: opened.native_head,
+      ...(opened.native_head ? { native_head: opened.native_head } : {}),
       imported_through: encodeCheckpoint(opened.imported_through),
       has_more: opened.has_more,
       ...(opened.next_import_after ? { next_import_after: opened.next_import_after } : {}),
@@ -279,13 +287,14 @@ export class LocalHostServer {
     };
   }
 
-  private async submit(peer: string, request: Extract<HostSessionRequest, { op: 'submit' }>): Promise<unknown> {
+  private async submit(peer: string, request: Extract<HostSessionRequest, { op: 'submit' | 'submit_attached' }>): Promise<unknown> {
     const result = await this.options.host.submit(
       peer,
       request.session_id,
       request.request_id,
       request.prompt,
-      request.profile_json
+      request.op === 'submit' ? request.profile_json : undefined,
+      request.op === 'submit_attached' ? request.attachments : undefined
     );
     return {
       state: result.state,

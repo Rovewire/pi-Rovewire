@@ -1,8 +1,17 @@
 import type { AttemptOutcome, LiveEvent, ProjectedEvent, RequestRecord } from './types.js';
 
+export type HostInputKind = 'command' | 'file' | 'session';
+
+export interface HostInputCandidate {
+  id: string;
+  label: string;
+  description?: string;
+}
+
 export type HostSessionRequest =
   | { op: 'describe' }
   | { op: 'catalog' }
+  | { op: 'input_candidates'; session_id: string; kind: HostInputKind; query: string }
   | { op: 'status' }
   | {
       op: 'open';
@@ -30,6 +39,13 @@ export type HostSessionRequest =
       request_id: string;
       prompt: string;
       profile_json?: string;
+    }
+  | {
+      op: 'submit_attached';
+      session_id: string;
+      request_id: string;
+      prompt: string;
+      attachments: readonly import('./attachments.js').AttachedFile[];
     }
   | {
       op: 'live';
@@ -70,7 +86,7 @@ export interface HostOpen {
   binding_id: string;
   workspace_id: string;
   native_session_id: string;
-  native_head: string;
+  native_head?: string;
   imported_through: string;
   has_more: boolean;
   next_import_after?: string;
@@ -99,6 +115,7 @@ export interface HostLive {
 
 export interface HostSessionResponseMap {
   describe: HostDescribe;
+  input_candidates: HostInputCandidate[];
   catalog: {
     workspaces: Array<{
       workspace_id: string;

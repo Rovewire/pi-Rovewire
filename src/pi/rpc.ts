@@ -104,7 +104,8 @@ export class PiRpcProcess extends EventEmitter {
     const finish = (code: number | null, signal: NodeJS.Signals | null) => {
       if (this.exited) return;
       this.exited = true;
-      const error = new HostError('execution_failed', 'Pi process exited');
+      const reason = signal ? `signal ${signal}` : `exit code ${code}`;
+      const error = new HostError('execution_failed', `Pi process exited (${reason})`);
       this.failAll(error);
       for (const waiter of this.settledWaiters.splice(0)) {
         clearTimeout(waiter.timer);
@@ -140,6 +141,19 @@ export class PiRpcProcess extends EventEmitter {
   onEvent(listener: (record: PiRpcRecord) => void): () => void {
     this.on('event', listener);
     return () => this.off('event', listener);
+  }
+
+  async getCommands(): Promise<import('./runtime.js').PiCommand[]> {
+    const data = await this.command({ type: 'get_commands' }, 15000) as { commands?: unknown };
+    if (!Array.isArray(data?.commands)) throw new HostError('execution_failed', 'Pi returned no command directory');
+    return data.commands.flatMap((command: { name?: unknown; description?: unknown } | null) =>
+      typeof command?.name === 'string' && /^[A-Za-z0-9][A-Za-z0-9_:/.-]{0,127}$/.test(command.name)
+        ? [{
+            name: command.name,
+            ...(typeof command.description === 'string' ? { description: command.description } : {})
+          }]
+        : []
+    );
   }
 
   async getState(timeoutMs = 15000): Promise<PiSessionState> {
@@ -184,9 +198,9 @@ export class PiRpcProcess extends EventEmitter {
     };
   }
 
-  async prompt(message: string, timeoutMs = 30000): Promise<{ disposition: string }> {
+  async prompt(message: string, timeoutMs = 30000, images?: readonly import('../attachments.js').PiImage[]): Promise<{ disposition: string }> {
     try {
-      const data = await this.command({ type: 'prompt', message }, timeoutMs);
+      const data = await this.command({ type: 'prompt', message, ...(images?.length ? { images } : {}) }, timeoutMs);
       const disposition =
         data && typeof data === 'object' && typeof (data as Record<string, unknown>).disposition === 'string'
           ? ((data as Record<string, unknown>).disposition as string)

@@ -1,11 +1,14 @@
-import { HostError } from '../errors.js';
+import { stat } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import { asHostError, HostError } from '../errors.js';
 import type { PiRpcRecord, PiSessionEntry, PiSessionState } from '../types.js';
 import { PiRpcProcess, type PiProcessOptions } from './rpc.js';
 
 export interface PiRuntime {
+  commands?(): Promise<PiCommand[]>;
   state(): Promise<PiSessionState>;
   entries(since?: string): Promise<{ entries: PiSessionEntry[]; leafId: string | null }>;
-  prompt(message: string): Promise<{ disposition: string }>;
+  prompt(message: string, images?: readonly import('../attachments.js').PiImage[]): Promise<{ disposition: string }>;
   abort(): Promise<void>;
   waitForSettled(timeoutMs?: number, afterCount?: number): Promise<PiRpcRecord>;
   settlementCount(): number;
@@ -14,6 +17,11 @@ export interface PiRuntime {
   lastSettled(): PiRpcRecord | undefined;
   close(): Promise<void>;
   nativeSessionId(): Promise<string>;
+}
+
+export interface PiCommand {
+  name: string;
+  description?: string;
 }
 
 export interface OpenRuntimeOptions {
@@ -27,6 +35,7 @@ export interface OpenRuntimeOptions {
   model?: string;
   thinking?: string;
   tools?: string[];
+  extensionPaths?: string[];
   env?: Record<string, string>;
 }
 
@@ -36,6 +45,15 @@ export class RpcPiRuntime implements PiRuntime {
   private constructor(private readonly process: PiRpcProcess) {}
 
   static async open(options: OpenRuntimeOptions): Promise<RpcPiRuntime> {
+    if (/\.[cm]?[jt]s$/i.test(options.piCli)) {
+      const script = resolve(options.workspace, options.piCli);
+      const entry = await stat(script).catch((error: unknown) => {
+        throw new HostError('execution_failed', `cannot access Pi CLI at ${script}: ${asHostError(error).message}`);
+      });
+      if (!entry.isFile()) {
+        throw new HostError('execution_failed', `Pi CLI is not a file at ${script}`);
+      }
+    }
     const processOptions: PiProcessOptions = {
       cli: options.piCli,
       cwd: options.workspace,
@@ -47,6 +65,7 @@ export class RpcPiRuntime implements PiRuntime {
       ...(options.model ? { model: options.model } : {}),
       ...(options.thinking ? { thinking: options.thinking } : {}),
       ...(options.tools ? { tools: options.tools } : {}),
+      ...(options.extensionPaths ? { extraArgs: options.extensionPaths.flatMap((path) => ['--extension', path]) } : {}),
       ...(options.env ? { env: options.env } : {})
     };
     const process = new PiRpcProcess(processOptions);
@@ -56,8 +75,15 @@ export class RpcPiRuntime implements PiRuntime {
       return runtime;
     } catch (error) {
       await process.close(1000);
-      throw error;
+      throw new HostError(
+        'execution_failed',
+        `Pi failed to start with piCli ${options.piCli}: ${asHostError(error).message}`
+      );
     }
+  }
+
+  commands(): Promise<PiCommand[]> {
+    return this.process.getCommands();
   }
 
   state(): Promise<PiSessionState> {
@@ -68,8 +94,8 @@ export class RpcPiRuntime implements PiRuntime {
     return since ? this.process.getEntries(since) : this.process.getEntries();
   }
 
-  prompt(message: string): Promise<{ disposition: string }> {
-    return this.process.prompt(message);
+  prompt(message: string, images?: readonly import('../attachments.js').PiImage[]): Promise<{ disposition: string }> {
+    return this.process.prompt(message, undefined, images);
   }
 
   abort(): Promise<void> {

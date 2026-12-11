@@ -35,6 +35,18 @@ host-session path is implemented in Rovewire #253–#257.
 
 ## Request flow
 
+The attachment-aware `submit_attached` loopback operation carries a verified
+manifest from the Gateway. The connector resolves the files inside the shared
+`stateDir/turn-attachments` directory and checks their sizes and SHA-256
+digests before submitting. Pi 1.8.0 receives image blocks in
+[`prompt.images`](https://docs.pi.dev/latest/rpc-commands#prompt).
+The configured model must accept image input to use those blocks.
+The connector includes up to 32 KiB of verified UTF-8 file content in the
+native prompt. Other files are represented by name and local path and require
+the Pi read tool in the effective profile. The adapter
+journal fingerprints the manifest so a changed manifest cannot replay the
+same request ID as an earlier turn.
+
 1. **catalog** filters configured workspaces by `read_peers`, calls
    `listSessions()` for each, and adds `busy` only when this process holds a
    runtime for that session.
@@ -200,6 +212,15 @@ directory. It does not write into Pi's global configuration.
   journal or outbox, and are lost on restart. `live` serves them by checkpoint.
 - Token-level durable streaming is rejected by profile validation
   (`streaming` must be `final_only`).
+- **Interactive sessions.** `input_candidates` queries Pi for slash command
+  names and authorized file/session references. The connector resolves those
+  selections before execution, verifies attachments from the Gateway's upload
+  channel, and emits transient thinking, text, and tool frames to authorized
+  readers. The Gateway gates attached submission until every file verifies.
+  The integrated DSH → Gateway → Pi candidate passed all three strict
+  [real-chain scenarios](https://github.com/Rovewire/dsh-Rovewire/blob/main/docs/dsh2pi-real-chain-acceptance.md#interactive-session-qualification).
+  Browser manual acceptance on a real device and the 0.0.2 release follow
+  integration.
 
 ### Projection
 
@@ -214,12 +235,12 @@ directory. It does not write into Pi's global configuration.
 - Only the active branch (leaf plus `parentId` chain) is projected. A malformed
   chain with no parent links collapses to the leaf entry, so callers must supply
   Pi entries that preserve parent links.
-- Unknown optional payloads are always skipped. Reasoning text is controlled
-  separately by `publishReasoning`; the two settings are not coupled.
+- Unknown optional payloads are always skipped. The adapter forwards Pi
+  thinking deltas to authorized session readers during execution.
 - Step IDs are derived from the user entry ID (`pi-step-<entry>`). There is no
   reviewed canonical `step_id` rule yet.
-- System, custom, and custom-message content is never published. Reasoning is
-  off by default.
+- System, custom, and custom-message content is never published. Historical
+  reasoning projection is controlled by `publishReasoning`.
 - Tool summaries are bounded plain text; raw arguments/results exist only in the
   local detail store. Details over 1 MiB are dropped and reported as gaps. A
   repeated `toolCallId` produces one durable tool event. While a run is still

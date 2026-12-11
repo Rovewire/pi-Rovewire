@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { createServer, connect } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -109,6 +109,27 @@ test('serve arguments parse the Gateway supervisor contract', () => {
 test('serve arguments accept a bracketed IPv6 loopback address', () => {
   const parsed = parseServeArgs(baseArgs({ '--address': '[::1]:0' }));
   assert.deepEqual(parsed.address, { host: '::1', port: 0 });
+});
+
+test('the bin shows help without starting the adapter', () => {
+  const cli = fileURLToPath(new URL('../src/cli.js', import.meta.url));
+  for (const args of [['--help'], ['serve', '--help'], ['serve', '-h']]) {
+    const result = spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /Usage:[\s\S]*pi-rovewire serve/);
+    assert.match(result.stdout, /--workspaces-json/);
+    assert.equal(result.stderr, '');
+  }
+});
+
+test('the bin reports invalid arguments in one line with a help hint', () => {
+  const cli = fileURLToPath(new URL('../src/cli.js', import.meta.url));
+  for (const args of [[], ['serve', '--address'], ['serve', '--unknown\nflag']]) {
+    const result = spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8' });
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, /^pi-rovewire: [^\r\n]+--help\)\n$/);
+  }
 });
 
 test('serve argument parsing rejects incomplete or unexpected arguments', () => {

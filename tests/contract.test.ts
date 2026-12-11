@@ -99,6 +99,26 @@ function positionsOf(events: ReadonlyArray<{ native_position: number }>): number
   return events.map((entry) => entry.native_position);
 }
 
+test('an empty history omits its cut and reopens at position zero', { skip: needsPi }, async (t) => {
+  const env = await createTestEnvironment();
+  const factory = new FakeRuntimeFactory({ sessionId: env.sessionId });
+  const { host, server, port } = await startContract(env, factory);
+  t.after(async () => {
+    await server.close();
+    await host.close();
+    await rm(env.root, { recursive: true, force: true });
+  });
+  await writeSessionFixture(env.sessionFile, env.sessionId, env.workspace, []);
+  const client = new PiHostClient({ port, token: TOKEN, peer: 'alice' });
+  const request = { op: 'open', native_session_id: env.sessionId, mode: 'read' } as const;
+  const opened = await client.open(request);
+  assert.equal(opened.native_head, undefined);
+  assert.equal(decodeCheckpoint(opened.imported_through), 0);
+  assert.equal(opened.has_more, false);
+  assert.deepEqual(opened.entries, []);
+  assert.deepEqual(await client.open(request), opened);
+});
+
 test('local adapter rejects a token mismatch', async (t) => {
   const env = await createTestEnvironment();
   const factory = new FakeRuntimeFactory({ sessionId: env.sessionId });
@@ -160,7 +180,8 @@ test('describe returns the frozen RPC v1 shape with stable host identity', { ski
     'live',
     'cancel',
     'detail',
-    'lookup'
+    'lookup',
+    'input_candidates'
   ]);
   assert.deepEqual(described.constraints, {
     import: { max_entries: 64, max_bytes: 1048576, max_partial_ms: 900000 },
@@ -239,8 +260,7 @@ test('open, read, and detail match the frozen shapes and paginate', { skip: need
   assert.equal(decodeCheckpoint(opened.imported_through), 10);
   assert.equal(opened.has_more, false);
   assert.equal(opened.next_import_after, undefined);
-  assert.equal(typeof opened.native_head, 'string');
-  assert.ok(opened.native_head.length > 0);
+  assert.ok(typeof opened.native_head === 'string' && opened.native_head.length > 0);
   assert.equal(opened.adaptation_complete, false);
   assert.deepEqual(opened.gaps, ['unknown required native entry type: mystery_required']);
   // The first import page carries the whole ten-event history, positions 1..10.
@@ -682,6 +702,10 @@ test('live frames are ephemeral and never enter the durable read', { skip: needs
     assistantMessageEvent: { type: 'text_delta', delta: 'EPHEMERAL_DELTA' }
   });
   runtime.emit({
+    type: 'message_update',
+    assistantMessageEvent: { type: 'thinking_delta', delta: 'EPHEMERAL_REASONING' }
+  });
+  runtime.emit({
     type: 'tool_execution_start',
     toolCallId: 'live-tool-call',
     toolName: 'read'
@@ -728,14 +752,17 @@ test('live frames are ephemeral and never enter the durable read', { skip: needs
   assert.ok(text);
   assert.equal(text.transient, true);
   assert.equal(text.text, 'EPHEMERAL_DELTA');
+  assert.equal(live.frames.find((frame) => frame.kind === 'thinking_delta')?.text, 'EPHEMERAL_REASONING');
   const toolStart = live.frames.find((frame) => frame.kind === 'tool_started');
   assert.ok(toolStart);
   assert.equal(toolStart.tool_call_id, 'live-tool-call');
   assert.equal(toolStart.status, 'running');
+  assert.equal(toolStart.text, 'read');
 
   const durable = await alice.read(created.binding_id, 0, 64);
   assert.deepEqual(durable.events, []);
   assert.equal(JSON.stringify(durable.events).includes('EPHEMERAL_DELTA'), false);
+  assert.equal(JSON.stringify(durable.events).includes('EPHEMERAL_REASONING'), false);
 
   // A checkpoint past the buffered frames yields nothing; frames are never replayed
   // as durable history.

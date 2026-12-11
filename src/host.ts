@@ -1,6 +1,7 @@
+import { loadAttachments, withAttachmentContext, type AttachedFile } from './attachments.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { isAbsolute, join, resolve } from 'node:path';
-import { canonicalJson, oneLine, safeLabel, sha256Hex } from './canonical.js';
+import { boundedText, canonicalJson, oneLine, safeLabel, sha256Hex } from './canonical.js';
 import { decodeCheckpoint, encodeCheckpoint } from './checkpoints.js';
 import { HostError, asHostError } from './errors.js';
 import { RequestJournal } from './journal.js';
@@ -28,7 +29,8 @@ import {
   toSummary
 } from './pi/discovery.js';
 import { RpcPiRuntime, type OpenRuntimeOptions, type PiRuntime, type RuntimeFactory } from './pi/runtime.js';
-import type { HostDescribe, HostLive, HostLiveFrame, PiRuntimeStatus } from './protocol.js';
+import type { HostDescribe, HostInputCandidate, HostInputKind, HostLive, HostLiveFrame, PiRuntimeStatus } from './protocol.js';
+import { fileCandidates, resolveReferences } from './pi/references.js';
 import { atomicWrite, ensureDir, readJson } from './store.js';
 import type {
   AttemptOutcome,
@@ -65,6 +67,7 @@ export interface PiHostConfig {
   model?: string;
   thinking?: string;
   tools?: string[];
+  extensionPaths?: string[];
   publishReasoning?: boolean;
   leaseTtlMs?: number;
   runtimeFactory?: RuntimeFactory;
@@ -191,7 +194,7 @@ export class PiHostService {
   private readonly runtimes = new Map<string, PiRuntime>();
   private readonly liveHints = new Map<string, LiveEvent[]>();
   private readonly liveFrames = new Map<string, BufferedLive[]>();
-  private readonly liveSequences = new Map<string, number>();
+  private liveSequence = 0;
   private readonly unsubscribers = new Map<string, () => void>();
   private readonly exitUnsubscribers = new Map<string, () => void>();
   private readonly journal: RequestJournal;
@@ -204,6 +207,7 @@ export class PiHostService {
   private readonly runtimeOpens = new Map<string, Promise<PiRuntime>>();
   private readonly runtimeProfiles = new Map<string, string>();
   private readonly leasedSessions = new Set<string>();
+  private readonly openFlights = new Map<string, Promise<OpenResult>>();
   private readonly createFlights = new Map<
     string,
     { fingerprint: string; promise: Promise<OpenResult> }
@@ -283,12 +287,44 @@ export class PiHostService {
     return { workspaces, sessions };
   }
 
+  async inputCandidates(peer: string, sessionId: string, kind: HostInputKind, query: string): Promise<HostInputCandidate[]> {
+    if (typeof sessionId !== 'string' || typeof query !== 'string' ||
+        Buffer.byteLength(query) > 512 || /[\u0000-\u001f\u007f]/.test(query) ||
+        (kind !== 'command' && kind !== 'file' && kind !== 'session')) {
+      throw new HostError('invalid_request', 'invalid input query');
+    }
+    const binding = await this.requireBinding(peer, sessionId);
+    const workspace = this.workspaceById(binding.workspace_id);
+    if (!this.canContinue(peer, workspace) || binding.write_peer !== peer) {
+      throw new HostError('grant_denied', 'input discovery requires a write binding');
+    }
+    const search = query.toLowerCase();
+    if (kind === 'file') return fileCandidates(workspace.path, search);
+    if (kind === 'session') {
+      const sessions = await listSessions(workspace.path, this.config.sessionDir, this.config.piPackageEntry);
+      return sessions.filter((session) => session.id !== binding.native_session_id)
+        .map((session) => ({ id: session.id, label: sanitizeTitle(session.name || session.firstMessage || session.id) || session.id }))
+        .filter((candidate) => candidate.label.toLowerCase().includes(search) || candidate.id.toLowerCase().includes(search))
+        .slice(0, 50);
+    }
+    await this.ensureWriteLease(binding);
+    const profile = this.parseProfile(binding.profile ? canonicalJson(binding.profile) : undefined, workspace.id);
+    const runtime = await this.ensureRuntime(binding, profile.profile, profile.digest);
+    const commands = await runtime.commands?.() ?? [];
+    return commands.filter((command) => command.name.toLowerCase().includes(search)).slice(0, 50)
+      .map((command) => ({
+        id: command.name,
+        label: command.name,
+        ...(command.description ? { description: oneLine(command.description, 256) } : {})
+      }));
+  }
+
   describe(): HostDescribe {
     return {
       instance_id: this.instanceId,
       host_ref: this.hostRef,
       display_name: this.displayName,
-      operations: ['catalog', 'open', 'create', 'read', 'submit', 'live', 'cancel', 'detail', 'lookup'],
+      operations: ['catalog', 'open', 'create', 'read', 'submit', 'live', 'cancel', 'detail', 'lookup', 'input_candidates'],
       constraints: {
         import: {
           max_entries: IMPORT_MAX_ENTRIES,
@@ -317,6 +353,21 @@ export class PiHostService {
   }
 
   async open(peer: string, request: OpenRequest): Promise<OpenResult> {
+    const key = request.native_session_id;
+    const previous = this.openFlights.get(key);
+    const work = (async () => {
+      await previous?.catch(() => undefined);
+      return this.openInner(peer, request);
+    })();
+    this.openFlights.set(key, work);
+    try {
+      return await work;
+    } finally {
+      if (this.openFlights.get(key) === work) this.openFlights.delete(key);
+    }
+  }
+
+  private async openInner(peer: string, request: OpenRequest): Promise<OpenResult> {
     const mode = request.mode ?? 'read';
     if (mode !== 'read' && mode !== 'continue') {
       throw new HostError('invalid_request', 'open mode must be read or continue');
@@ -337,6 +388,9 @@ export class PiHostService {
     }
     const sessionId = this.localSessionId(workspace.id, request.native_session_id);
     let binding = await this.loadBinding(sessionId);
+    if (mode === 'continue' && binding?.write_peer !== undefined && binding.write_peer !== peer) {
+      throw new HostError('grant_denied', 'another peer owns continuation of this session');
+    }
     if (!binding) {
       binding = {
         session_id: sessionId,
@@ -346,10 +400,8 @@ export class PiHostService {
         session_file: sessionPath,
         created_at: this.now().toISOString()
       };
-      await this.saveBinding(binding);
     } else if (!samePath(binding.session_file, sessionPath)) {
       binding.session_file = sessionPath;
-      await this.saveBinding(binding);
     }
     const runtime = this.runtimes.get(sessionId);
     let busy = false;
@@ -373,16 +425,12 @@ export class PiHostService {
       binding.native_head_position = projected.events.at(-1)?.native_position ?? 0;
       binding.import_started_at = this.now().toISOString();
       binding.imported_through = 0;
-      await this.saveBinding(binding);
     }
     let startPosition = binding.imported_through ?? 0;
     if (request.import_after !== undefined) {
       const position = this.parseImportToken(sessionId, request.import_after, startPosition);
       startPosition = Math.max(startPosition, position);
-      if (startPosition !== binding.imported_through) {
-        binding.imported_through = startPosition;
-        await this.saveBinding(binding);
-      }
+      binding.imported_through = startPosition;
     }
     const cutPosition = binding.native_head_position ?? 0;
     const requestedEntries =
@@ -396,7 +444,6 @@ export class PiHostService {
     if (page.length > 0) {
       binding.imported_through = page.at(-1)?.native_position ?? startPosition;
       binding.import_started_at ??= this.now().toISOString();
-      await this.saveBinding(binding);
     }
     if (mode === 'continue') {
       if (this.activeAttempts.has(sessionId)) {
@@ -411,11 +458,18 @@ export class PiHostService {
       }
       const attestation: LeaseAttestation = requested ?? 'adapter_created';
       await this.lease.acquire(sessionId, this.owner, attestation, this.config.leaseTtlMs);
-      this.leasedSessions.add(sessionId);
       binding.attestation = attestation;
       binding.write_peer = peer;
-      await this.saveBinding(binding);
     }
+    try {
+      await this.saveBinding(binding);
+    } catch (error) {
+      if (mode === 'continue' && !this.leasedSessions.has(sessionId)) {
+        await this.lease.release(sessionId, this.owner);
+      }
+      throw error;
+    }
+    if (mode === 'continue') this.leasedSessions.add(sessionId);
     const importedThrough = binding.imported_through ?? startPosition;
     const hasMore = importedThrough < cutPosition;
     const startedAt = binding.import_started_at ?? this.now().toISOString();
@@ -703,25 +757,26 @@ export class PiHostService {
     const frames: HostLiveFrame[] = [];
     // The numeric sequence is adapter-internal; the wire carries only the opaque
     // encoded checkpoint on both each frame and the resume token.
-    let lastCheckpoint = after;
     for (const frame of page) {
       const kind = liveKind(frame.event);
       if (!kind) continue;
-      lastCheckpoint = frame.checkpoint;
+      const text = frame.event.text ?? (frame.event.tool_call_id ? frame.event.name : undefined);
       frames.push({
         kind,
         attempt_id: frame.attempt_id,
         ...(frame.event.tool_call_id ? { tool_call_id: frame.event.tool_call_id } : {}),
         native_checkpoint: encodeCheckpoint(frame.checkpoint),
         transient: true,
-        ...(frame.event.text !== undefined ? { text: frame.event.text } : {}),
+        ...(text !== undefined ? { text } : {}),
         ...(frame.event.status ? { status: frame.event.status } : {}),
         ...(frame.event.outcome ? { outcome: frame.event.outcome } : {})
       });
     }
+    // Advance across internal events even when a page contains no public frame.
+    const lastCheckpoint = page.at(-1)?.checkpoint;
     return {
       frames,
-      ...(frames.length > 0
+      ...(lastCheckpoint !== undefined
         ? { next_live_checkpoint: encodeCheckpoint(lastCheckpoint) }
         : {}),
       has_more: page.length < readable.length
@@ -744,9 +799,10 @@ export class PiHostService {
     sessionId: string,
     requestId: string,
     prompt: string,
-    profileJson: string | undefined
+    profileJson: string | undefined,
+    attachments: readonly AttachedFile[] = []
   ): Promise<SubmitResult> {
-    const work = this.submitInner(peer, sessionId, requestId, prompt, profileJson);
+    const work = this.submitInner(peer, sessionId, requestId, prompt, profileJson, attachments);
     this.inflightSubmits.add(work);
     try {
       return await work;
@@ -760,7 +816,8 @@ export class PiHostService {
     sessionId: string,
     requestId: string,
     prompt: string,
-    profileJson: string | undefined
+    profileJson: string | undefined,
+    attachments: readonly AttachedFile[]
   ): Promise<SubmitResult> {
     if (!requestId || requestId.length > 128) {
       throw new HostError('invalid_request', 'request_id is required');
@@ -768,7 +825,7 @@ export class PiHostService {
     if (!prompt || Buffer.byteLength(prompt, 'utf8') > 64 * 1024) {
       throw new HostError('invalid_request', 'prompt is empty or too large');
     }
-    if (detectTypedInteraction(prompt)) {
+    if (unsupportedInteraction(prompt)) {
       throw new HostError(
         'unsupported_capability',
         'typed slash, @reference, or attachment input is unsupported; send plain prompt text'
@@ -806,12 +863,22 @@ export class PiHostService {
       );
     }
 
+    const { images, documents } = await loadAttachments(this.config.stateDir, attachments).catch(error => {
+      if (error instanceof HostError) throw error;
+      throw new HostError('invalid_request', 'Gateway attachment is unavailable');
+    });
+    const tools = profile.profile.tools ?? this.config.tools;
+    if (documents.some(document => 'path' in document) && !tools?.includes('read')) {
+      throw new HostError('unsupported_capability', 'Binary or large text attachments require the Pi read tool');
+    }
+    const effectivePrompt = withAttachmentContext(prompt, documents);
     const beginRequest = {
       request_id: requestId,
       requester: peer,
       session_id: sessionId,
       native_session_id: binding.native_session_id,
-      prompt,
+      prompt: effectivePrompt,
+      ...(attachments.length ? { attachment_manifest: sha256Hex(canonicalJson(attachments)) } : {}),
       profile_digest: profile.digest
     };
     // Deduplicate before touching the lease or spawning Pi: a lost receipt must
@@ -824,17 +891,7 @@ export class PiHostService {
       return this.fromRecord(existing);
     }
 
-    await this.lease.assertOwned(sessionId, this.owner).catch(async () => {
-      const adopt = binding.attestation;
-      if (!adopt) {
-        throw new HostError(
-          'session_not_exclusive',
-          'submit requires an adapter-owned lease or a recorded write open'
-        );
-      }
-      await this.lease.acquire(sessionId, this.owner, adopt, this.config.leaseTtlMs);
-      this.leasedSessions.add(sessionId);
-    });
+    await this.ensureWriteLease(binding);
 
     const begun = await this.journal.begin(beginRequest);
     if (!begun.created) return this.fromRecord(begun.record);
@@ -855,6 +912,9 @@ export class PiHostService {
     this.activeAttempts.set(sessionId, attemptId);
 
     let promptAttempted = false;
+    const command = /^\/([^\s]+)/.exec(prompt.trimStart())?.[1];
+    const notifications: string[] = [];
+    let stopNotifications: (() => void) | undefined;
     try {
       const runtime = await this.ensureRuntime(binding, profile.profile, profile.digest);
       const state = await runtime.state();
@@ -871,6 +931,14 @@ export class PiHostService {
         );
       }
 
+      if (command && !(await runtime.commands?.())?.some((entry) => entry.name === command)) {
+        throw new HostError('unsupported_capability', 'Pi does not offer this command in the current session');
+      }
+      const resolvedPrompt = await resolveReferences(prompt, {
+        workspace: workspace.path, sessionDir: this.config.sessionDir,
+        nativeSessionId: binding.native_session_id, packageEntry: this.config.piPackageEntry,
+        canRead: this.canRead(peer, workspace)
+      });
       const before = await runtime.entries();
       const baselineEntryId = before.entries.at(-1)?.id;
       const beforeProjection = projectSession(selectActiveBranch(before.entries, before.leafId), {
@@ -888,13 +956,35 @@ export class PiHostService {
       });
       const settleBaseline = runtime.settlementCount();
       this.attemptSettleBaselines.set(sessionId, settleBaseline);
+      let notificationFailed = false;
+      if (command) {
+        stopNotifications = runtime.onEvent((event) => {
+          if (event.type !== 'extension_ui_request' || event.method !== 'notify') return;
+          if (event.notifyType === 'error') notificationFailed = true;
+          if (typeof event.message === 'string' && notifications.length < 16) {
+            notifications.push(boundedText(event.message.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, ''), 1024));
+          }
+        });
+      }
       const settledPromise = runtime.waitForSettled(60_000, settleBaseline);
       settledPromise.catch(() => undefined);
       promptAttempted = true;
-      const accepted = await runtime.prompt(prompt);
+      const accepted = await runtime.prompt(
+        command ? resolvedPrompt.trimStart() : withAttachmentContext(resolvedPrompt, documents), images);
       if (accepted.disposition === 'handled') {
-        const unknown = await this.updateJournal(record, { state: 'outcome_unknown' });
-        return this.fromRecord(unknown);
+        if (!command) {
+          const unknown = await this.updateJournal(record, { state: 'outcome_unknown' });
+          return this.fromRecord(unknown);
+        }
+        const commandResult: ProjectedEvent = {
+          native_entry_id: attemptId + ':command',
+          native_position: baselineCursor + 1,
+          event: { type: 'agent_output', text: notifications.filter(Boolean).join('\n') || 'Pi handled /' + command }
+        };
+        const state = notificationFailed ? 'failed' : 'completed';
+        const updated = await this.updateJournal(record, { state, command_result: commandResult });
+        await this.outbox.markTerminal(attemptId, state);
+        return this.fromRecord(updated);
       }
       const settled = await settledPromise;
 
@@ -983,6 +1073,7 @@ export class PiHostService {
       }
       throw host;
     } finally {
+      stopNotifications?.();
       if (this.activeAttempts.get(sessionId) === attemptId) {
         this.activeAttempts.delete(sessionId);
         this.attemptSettleBaselines.delete(sessionId);
@@ -1279,6 +1370,21 @@ export class PiHostService {
     }
   }
 
+  private async ensureWriteLease(binding: Binding): Promise<void> {
+    const sessionId = binding.session_id;
+    await this.lease.assertOwned(sessionId, this.owner).catch(async () => {
+      const adopt = binding.attestation;
+      if (!adopt) {
+        throw new HostError(
+          'session_not_exclusive',
+          'submit requires an adapter-owned lease or a recorded write open'
+        );
+      }
+      await this.lease.acquire(sessionId, this.owner, adopt, this.config.leaseTtlMs);
+      this.leasedSessions.add(sessionId);
+    });
+  }
+
   private async ensureRuntime(
     binding: Binding,
     profile: PiAgentProfile,
@@ -1355,6 +1461,7 @@ export class PiHostService {
     }
     const open: OpenRuntimeOptions = {
       piCli: this.config.piCli,
+      ...(this.config.extensionPaths ? { extensionPaths: this.config.extensionPaths } : {}),
       workspace: options.workspace,
       agentDir: this.config.agentDir,
       sessionDir: this.config.sessionDir,
@@ -1393,12 +1500,9 @@ export class PiHostService {
     this.runtimes.set(sessionId, runtime);
     this.liveHints.set(sessionId, []);
     this.liveFrames.set(sessionId, []);
-    this.liveSequences.set(sessionId, 0);
     if (profileDigest) this.runtimeProfiles.set(sessionId, profileDigest);
     const unsubscribe = runtime.onEvent((record) => {
-      const event = projectLive(record, Date.now(), {
-        publishReasoning: this.config.publishReasoning === true
-      });
+      const event = projectLive(record);
       if (!event) return;
       const buffer = this.liveHints.get(sessionId) ?? [];
       buffer.push(event);
@@ -1406,8 +1510,8 @@ export class PiHostService {
       this.liveHints.set(sessionId, buffer);
       // Ephemeral frames are kept in memory only: they never touch the journal,
       // the outbox, or any durable cursor, so losing them cannot fail a turn.
-      const checkpoint = (this.liveSequences.get(sessionId) ?? 0) + 1;
-      this.liveSequences.set(sessionId, checkpoint);
+      // A replacement Pi child must advance past the old child's checkpoints.
+      const checkpoint = ++this.liveSequence;
       const frames = this.liveFrames.get(sessionId) ?? [];
       frames.push({
         checkpoint,
@@ -1437,7 +1541,6 @@ export class PiHostService {
       this.runtimeProfiles.delete(sessionId);
       this.liveHints.delete(sessionId);
       this.liveFrames.delete(sessionId);
-      this.liveSequences.delete(sessionId);
     }
   }
 
@@ -1676,7 +1779,7 @@ export class PiHostService {
       attempt_id: record.attempt_id ?? '',
       state: record.state,
       cursor: record.cursor ?? 0,
-      events: [],
+      events: record.command_result ? [record.command_result] : [],
       gaps: [],
       ...(outcome ? { outcome } : {})
     };
@@ -1725,12 +1828,8 @@ function mapOutcome(outcome: AttemptOutcome): RequestRecord['state'] {
   }
 }
 
-function detectTypedInteraction(prompt: string): boolean {
+function unsupportedInteraction(prompt: string): boolean {
   const trimmed = prompt.trimStart();
-  // A typed interaction capability is out of scope for v1: unknown slash
-  // commands, @references, and attachments must never be smuggled in as prompt
-  // text. Ordinary prose that merely contains '@' is still a plain prompt.
-  if (/^\/[A-Za-z0-9][A-Za-z0-9_:-]*(\s|$)/.test(trimmed)) return true;
   if (/^@[A-Za-z0-9_.:/-]+(\s|$)/.test(trimmed)) return true;
   if (/\[attachment[:=]|<attachment\b|\[file:/i.test(prompt)) return true;
   return false;

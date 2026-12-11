@@ -1,3 +1,4 @@
+import { projectedUserPrompt } from './attachments.js';
 import { boundedText, canonicalJson, oneLine, safeLabel, sha256Hex } from './canonical.js';
 import type {
   AttemptOutcome,
@@ -236,7 +237,7 @@ export function projectSession(
       stepId = `pi-step-${safeLabel(entry.id)}`;
       stepOpen = true;
       if (opts.includeUserInput) {
-        const text = messageText(message);
+        const text = projectedUserPrompt(messageText(message)).split('\n\n<rovewire-reference-context>')[0] ?? '';
         if (text) {
           if (Buffer.byteLength(text, 'utf8') > MAX_EVENT_TEXT) {
             gaps.push(`user input ${entry.id} exceeds the event text limit and was truncated`);
@@ -489,8 +490,7 @@ export function terminalOutcome(
 
 export function projectLive(
   record: PiRpcRecord,
-  at = Date.now(),
-  options: { publishReasoning?: boolean } = {}
+  at = Date.now()
 ): LiveEvent | null {
   switch (record.type) {
     case 'message_update': {
@@ -499,7 +499,7 @@ export function projectLive(
       if (update.type === 'text_delta' && typeof update.delta === 'string') {
         return { type: 'message_delta', at, text: boundedText(update.delta, MAX_EVENT_TEXT) };
       }
-      if (options.publishReasoning && update.type === 'thinking_delta' && typeof update.delta === 'string') {
+      if (update.type === 'thinking_delta' && typeof update.delta === 'string') {
         return {
           type: 'thinking_delta',
           at,
