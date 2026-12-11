@@ -180,7 +180,8 @@ test('describe returns the frozen RPC v1 shape with stable host identity', { ski
     'live',
     'cancel',
     'detail',
-    'lookup'
+    'lookup',
+    'input_candidates'
   ]);
   assert.deepEqual(described.constraints, {
     import: { max_entries: 64, max_bytes: 1048576, max_partial_ms: 900000 },

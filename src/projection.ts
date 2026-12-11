@@ -236,7 +236,7 @@ export function projectSession(
       stepId = `pi-step-${safeLabel(entry.id)}`;
       stepOpen = true;
       if (opts.includeUserInput) {
-        const text = messageText(message);
+        const text = messageText(message).split('\n\n<rovewire-reference-context>')[0] ?? '';
         if (text) {
           if (Buffer.byteLength(text, 'utf8') > MAX_EVENT_TEXT) {
             gaps.push(`user input ${entry.id} exceeds the event text limit and was truncated`);

@@ -210,6 +210,7 @@ export interface RequestRecord {
   // Native entry ID that was the active leaf before the prompt was accepted.
   // Local recovery narrows its receipt scan to entries after this position.
   baseline_entry_id?: string;
+  command_result?: ProjectedEvent;
   // Native position the attempt reached, so a Gateway can resume reading without
   // re-prompting after a crash.
   cursor?: number;

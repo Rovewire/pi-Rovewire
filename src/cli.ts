@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { dirname, extname, join, resolve } from 'node:path';
+import { dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isSafeId } from './canonical.js';
 import { HostError } from './errors.js';
@@ -28,6 +28,7 @@ export interface ServeOptions {
   provider?: string;
   model?: string;
   tools?: string[];
+  extensionPaths?: string[];
 }
 
 export interface RunningServe {
@@ -51,7 +52,8 @@ const VALUE_FLAGS = new Set([
   '--pi-package',
   '--provider',
   '--model',
-  '--tools'
+  '--tools',
+  '--extensions-json'
 ]);
 
 const USAGE = `Usage:
@@ -78,6 +80,7 @@ Optional serve options:
   --provider <name>           Pi model provider
   --model <id>                Pi model ID
   --tools <names>             Comma-separated Pi tools to enable
+  --extensions-json <json>   Array of absolute paths to operator-approved Pi extensions
   -h, --help                 Show this help
 `;
 
@@ -154,6 +157,20 @@ export function parseWorkspacesJson(value: string): WorkspaceConfig[] {
   });
 }
 
+function parseExtensionPaths(value: string | undefined): string[] | undefined {
+  if (value === undefined) return undefined;
+  try {
+    const paths: unknown = JSON.parse(value);
+    if (Array.isArray(paths) && paths.length <= 32 &&
+        paths.every((path: unknown) => typeof path === 'string' && isAbsolute(path) && !path.includes('\0'))) {
+      return paths;
+    }
+  } catch {
+    // Report the argument error consistently for malformed JSON and paths.
+  }
+  throw new HostError('invalid_request', '--extensions-json must list up to 32 absolute paths');
+}
+
 export function parseServeArgs(argv: readonly string[]): ServeOptions {
   if (argv[0] !== 'serve') {
     throw new HostError('invalid_request', 'expected the "serve" command');
@@ -192,6 +209,7 @@ export function parseServeArgs(argv: readonly string[]): ServeOptions {
     .filter((tool) => tool.length > 0);
   const piCli = values.get('--pi-cli');
   const piPackage = values.get('--pi-package');
+  const extensionPaths = parseExtensionPaths(values.get('--extensions-json'));
   const provider = values.get('--provider');
   const model = values.get('--model');
   return {
@@ -206,7 +224,8 @@ export function parseServeArgs(argv: readonly string[]): ServeOptions {
     ...(piPackage ? { piPackage } : {}),
     ...(provider ? { provider } : {}),
     ...(model ? { model } : {}),
-    ...(tools ? { tools } : {})
+    ...(tools ? { tools } : {}),
+    ...(extensionPaths ? { extensionPaths } : {})
   };
 }
 
@@ -243,7 +262,8 @@ export async function startServe(options: ServeOptions): Promise<RunningServe> {
     ...(options.piPackage ? { piPackageEntry: options.piPackage } : {}),
     ...(options.provider ? { provider: options.provider } : {}),
     ...(options.model ? { model: options.model } : {}),
-    ...(options.tools ? { tools: options.tools } : {})
+    ...(options.tools ? { tools: options.tools } : {}),
+    ...(options.extensionPaths ? { extensionPaths: options.extensionPaths } : {})
   };
   const host = new PiHostService(config);
   const server = new LocalHostServer({
