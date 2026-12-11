@@ -1,3 +1,4 @@
+import { loadAttachments, withAttachmentContext, type AttachedFile } from './attachments.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { isAbsolute, join, resolve } from 'node:path';
 import { canonicalJson, oneLine, safeLabel, sha256Hex } from './canonical.js';
@@ -763,9 +764,10 @@ export class PiHostService {
     sessionId: string,
     requestId: string,
     prompt: string,
-    profileJson: string | undefined
+    profileJson: string | undefined,
+    attachments: readonly AttachedFile[] = []
   ): Promise<SubmitResult> {
-    const work = this.submitInner(peer, sessionId, requestId, prompt, profileJson);
+    const work = this.submitInner(peer, sessionId, requestId, prompt, profileJson, attachments);
     this.inflightSubmits.add(work);
     try {
       return await work;
@@ -779,7 +781,8 @@ export class PiHostService {
     sessionId: string,
     requestId: string,
     prompt: string,
-    profileJson: string | undefined
+    profileJson: string | undefined,
+    attachments: readonly AttachedFile[]
   ): Promise<SubmitResult> {
     if (!requestId || requestId.length > 128) {
       throw new HostError('invalid_request', 'request_id is required');
@@ -825,12 +828,22 @@ export class PiHostService {
       );
     }
 
+    const { images, documents } = await loadAttachments(this.config.stateDir, attachments).catch(error => {
+      if (error instanceof HostError) throw error;
+      throw new HostError('invalid_request', 'Gateway attachment is unavailable');
+    });
+    const tools = profile.profile.tools ?? this.config.tools;
+    if (documents.some(document => 'path' in document) && !tools?.includes('read')) {
+      throw new HostError('unsupported_capability', 'Binary or large text attachments require the Pi read tool');
+    }
+    const effectivePrompt = withAttachmentContext(prompt, documents);
     const beginRequest = {
       request_id: requestId,
       requester: peer,
       session_id: sessionId,
       native_session_id: binding.native_session_id,
-      prompt,
+      prompt: effectivePrompt,
+      ...(attachments.length ? { attachment_manifest: sha256Hex(canonicalJson(attachments)) } : {}),
       profile_digest: profile.digest
     };
     // Deduplicate before touching the lease or spawning Pi: a lost receipt must
@@ -910,7 +923,7 @@ export class PiHostService {
       const settledPromise = runtime.waitForSettled(60_000, settleBaseline);
       settledPromise.catch(() => undefined);
       promptAttempted = true;
-      const accepted = await runtime.prompt(prompt);
+      const accepted = await runtime.prompt(effectivePrompt, images);
       if (accepted.disposition === 'handled') {
         const unknown = await this.updateJournal(record, { state: 'outcome_unknown' });
         return this.fromRecord(unknown);

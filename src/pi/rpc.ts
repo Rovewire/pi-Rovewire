@@ -185,9 +185,9 @@ export class PiRpcProcess extends EventEmitter {
     };
   }
 
-  async prompt(message: string, timeoutMs = 30000): Promise<{ disposition: string }> {
+  async prompt(message: string, timeoutMs = 30000, images?: readonly import('../attachments.js').PiImage[]): Promise<{ disposition: string }> {
     try {
-      const data = await this.command({ type: 'prompt', message }, timeoutMs);
+      const data = await this.command({ type: 'prompt', message, ...(images?.length ? { images } : {}) }, timeoutMs);
       const disposition =
         data && typeof data === 'object' && typeof (data as Record<string, unknown>).disposition === 'string'
           ? ((data as Record<string, unknown>).disposition as string)

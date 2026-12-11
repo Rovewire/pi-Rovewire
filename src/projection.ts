@@ -1,3 +1,4 @@
+import { projectedUserPrompt } from './attachments.js';
 import { boundedText, canonicalJson, oneLine, safeLabel, sha256Hex } from './canonical.js';
 import type {
   AttemptOutcome,
@@ -236,7 +237,7 @@ export function projectSession(
       stepId = `pi-step-${safeLabel(entry.id)}`;
       stepOpen = true;
       if (opts.includeUserInput) {
-        const text = messageText(message);
+        const text = projectedUserPrompt(messageText(message));
         if (text) {
           if (Buffer.byteLength(text, 'utf8') > MAX_EVENT_TEXT) {
             gaps.push(`user input ${entry.id} exceeds the event text limit and was truncated`);
