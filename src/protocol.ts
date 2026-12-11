@@ -70,7 +70,7 @@ export interface HostOpen {
   binding_id: string;
   workspace_id: string;
   native_session_id: string;
-  native_head: string;
+  native_head?: string;
   imported_through: string;
   has_more: boolean;
   next_import_after?: string;

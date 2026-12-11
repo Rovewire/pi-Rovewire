@@ -99,6 +99,26 @@ function positionsOf(events: ReadonlyArray<{ native_position: number }>): number
   return events.map((entry) => entry.native_position);
 }
 
+test('an empty history omits its cut and reopens at position zero', { skip: needsPi }, async (t) => {
+  const env = await createTestEnvironment();
+  const factory = new FakeRuntimeFactory({ sessionId: env.sessionId });
+  const { host, server, port } = await startContract(env, factory);
+  t.after(async () => {
+    await server.close();
+    await host.close();
+    await rm(env.root, { recursive: true, force: true });
+  });
+  await writeSessionFixture(env.sessionFile, env.sessionId, env.workspace, []);
+  const client = new PiHostClient({ port, token: TOKEN, peer: 'alice' });
+  const request = { op: 'open', native_session_id: env.sessionId, mode: 'read' } as const;
+  const opened = await client.open(request);
+  assert.equal(opened.native_head, undefined);
+  assert.equal(decodeCheckpoint(opened.imported_through), 0);
+  assert.equal(opened.has_more, false);
+  assert.deepEqual(opened.entries, []);
+  assert.deepEqual(await client.open(request), opened);
+});
+
 test('local adapter rejects a token mismatch', async (t) => {
   const env = await createTestEnvironment();
   const factory = new FakeRuntimeFactory({ sessionId: env.sessionId });
@@ -239,8 +259,7 @@ test('open, read, and detail match the frozen shapes and paginate', { skip: need
   assert.equal(decodeCheckpoint(opened.imported_through), 10);
   assert.equal(opened.has_more, false);
   assert.equal(opened.next_import_after, undefined);
-  assert.equal(typeof opened.native_head, 'string');
-  assert.ok(opened.native_head.length > 0);
+  assert.ok(typeof opened.native_head === 'string' && opened.native_head.length > 0);
   assert.equal(opened.adaptation_complete, false);
   assert.deepEqual(opened.gaps, ['unknown required native entry type: mystery_required']);
   // The first import page carries the whole ten-event history, positions 1..10.
