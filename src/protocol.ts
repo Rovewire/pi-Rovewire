@@ -41,6 +41,13 @@ export type HostSessionRequest =
       profile_json?: string;
     }
   | {
+      op: 'submit_attached';
+      session_id: string;
+      request_id: string;
+      prompt: string;
+      attachments: readonly import('./attachments.js').AttachedFile[];
+    }
+  | {
       op: 'live';
       session_id: string;
       after_live_checkpoint?: string;

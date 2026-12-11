@@ -21,6 +21,7 @@ export interface BeginRequest {
   native_session_id: string;
   prompt: string;
   profile_digest?: string;
+  attachment_manifest?: string;
 }
 
 export class RequestJournal {
@@ -44,7 +45,8 @@ export class RequestJournal {
         session_id: request.session_id,
         native_session_id: request.native_session_id,
         prompt: request.prompt,
-        profile_digest: request.profile_digest ?? null
+        profile_digest: request.profile_digest ?? null,
+        ...(request.attachment_manifest ? { attachment_manifest: request.attachment_manifest } : {})
       }))
       .digest('hex');
   }

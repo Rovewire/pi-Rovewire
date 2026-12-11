@@ -8,7 +8,7 @@ export interface PiRuntime {
   commands?(): Promise<PiCommand[]>;
   state(): Promise<PiSessionState>;
   entries(since?: string): Promise<{ entries: PiSessionEntry[]; leafId: string | null }>;
-  prompt(message: string): Promise<{ disposition: string }>;
+  prompt(message: string, images?: readonly import('../attachments.js').PiImage[]): Promise<{ disposition: string }>;
   abort(): Promise<void>;
   waitForSettled(timeoutMs?: number, afterCount?: number): Promise<PiRpcRecord>;
   settlementCount(): number;
@@ -94,8 +94,8 @@ export class RpcPiRuntime implements PiRuntime {
     return since ? this.process.getEntries(since) : this.process.getEntries();
   }
 
-  prompt(message: string): Promise<{ disposition: string }> {
-    return this.process.prompt(message);
+  prompt(message: string, images?: readonly import('../attachments.js').PiImage[]): Promise<{ disposition: string }> {
+    return this.process.prompt(message, undefined, images);
   }
 
   abort(): Promise<void> {

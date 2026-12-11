@@ -35,6 +35,18 @@ host-session path is implemented in Rovewire #253–#257.
 
 ## Request flow
 
+The attachment-aware `submit_attached` loopback operation carries a verified
+manifest from the Gateway. The connector resolves the files inside the shared
+`stateDir/turn-attachments` directory and checks their sizes and SHA-256
+digests before submitting. Pi 1.8.0 receives image blocks in
+[`prompt.images`](https://docs.pi.dev/latest/rpc-commands#prompt).
+The configured model must accept image input to use those blocks.
+The connector includes up to 32 KiB of verified UTF-8 file content in the
+native prompt. Other files are represented by name and local path and require
+the Pi read tool in the effective profile. The adapter
+journal fingerprints the manifest so a changed manifest cannot replay the
+same request ID as an earlier turn.
+
 1. **catalog** filters configured workspaces by `read_peers`, calls
    `listSessions()` for each, and adds `busy` only when this process holds a
    runtime for that session.
