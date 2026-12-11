@@ -212,6 +212,15 @@ directory. It does not write into Pi's global configuration.
   journal or outbox, and are lost on restart. `live` serves them by checkpoint.
 - Token-level durable streaming is rejected by profile validation
   (`streaming` must be `final_only`).
+- **Interactive sessions.** `input_candidates` queries Pi for slash command
+  names and authorized file/session references. The connector resolves those
+  selections before execution, verifies attachments from the Gateway's upload
+  channel, and emits transient thinking, text, and tool frames to authorized
+  readers. The Gateway gates attached submission until every file verifies.
+  The integrated DSH → Gateway → Pi candidate passed all three strict
+  [real-chain scenarios](https://github.com/Rovewire/dsh-Rovewire/blob/main/docs/dsh2pi-real-chain-acceptance.md#interactive-session-qualification).
+  Browser manual acceptance on a real device and the 0.0.2 release follow
+  integration.
 
 ### Projection
 

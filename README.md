@@ -271,6 +271,11 @@ model.
   position. Each read drains the live buffer once, so a reconnecting reader
   cannot duplicate streamed fragments; canonical history remains the source of
   truth.
+- **Interactive input is implemented.** The connector validates Gateway-staged
+  attachments, emits live thinking, text, and tool frames, and serves remote
+  slash commands and file/session references. See
+  [interactive Pi Sessions](https://github.com/Rovewire/Rovewire/blob/main/docs/design/dsh2pi-interaction-and-streaming.md)
+  for the cross-repository contract and acceptance scope.
 - **Append-only history.** A later `context_edit` is reported as a
   `pi.context_edit.v1` host event and never rewrites the content already
   published at an earlier position.
