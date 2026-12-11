@@ -214,12 +214,12 @@ directory. It does not write into Pi's global configuration.
 - Only the active branch (leaf plus `parentId` chain) is projected. A malformed
   chain with no parent links collapses to the leaf entry, so callers must supply
   Pi entries that preserve parent links.
-- Unknown optional payloads are always skipped. Reasoning text is controlled
-  separately by `publishReasoning`; the two settings are not coupled.
+- Unknown optional payloads are always skipped. The adapter forwards Pi
+  thinking deltas to authorized session readers during execution.
 - Step IDs are derived from the user entry ID (`pi-step-<entry>`). There is no
   reviewed canonical `step_id` rule yet.
-- System, custom, and custom-message content is never published. Reasoning is
-  off by default.
+- System, custom, and custom-message content is never published. Historical
+  reasoning projection is controlled by `publishReasoning`.
 - Tool summaries are bounded plain text; raw arguments/results exist only in the
   local detail store. Details over 1 MiB are dropped and reported as gaps. A
   repeated `toolCallId` produces one durable tool event. While a run is still

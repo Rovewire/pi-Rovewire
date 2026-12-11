@@ -324,9 +324,8 @@ implementation.
   envelope is not itself the remote wire.
 - `host_live` is in v1. Durable history remains final-only; transient deltas
   are attempt-scoped hints and are never replayed.
-- Pi reasoning is private by default. The serve argument
-  `--publish-live-reasoning true` allows authorized readers to see transient
-  reasoning during execution and leaves durable history filtering in effect.
+- Authorized session readers receive Pi thinking deltas in `host_live`
+  alongside text and tool updates.
 - Old peers that do not select the capability remain compatible; the connector
   reports the host as unavailable rather than synthesizing an empty catalog.
 

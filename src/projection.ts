@@ -489,8 +489,7 @@ export function terminalOutcome(
 
 export function projectLive(
   record: PiRpcRecord,
-  at = Date.now(),
-  options: { publishReasoning?: boolean } = {}
+  at = Date.now()
 ): LiveEvent | null {
   switch (record.type) {
     case 'message_update': {
@@ -499,7 +498,7 @@ export function projectLive(
       if (update.type === 'text_delta' && typeof update.delta === 'string') {
         return { type: 'message_delta', at, text: boundedText(update.delta, MAX_EVENT_TEXT) };
       }
-      if (options.publishReasoning && update.type === 'thinking_delta' && typeof update.delta === 'string') {
+      if (update.type === 'thinking_delta' && typeof update.delta === 'string') {
         return {
           type: 'thinking_delta',
           at,

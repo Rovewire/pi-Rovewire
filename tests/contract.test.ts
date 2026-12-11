@@ -71,10 +71,9 @@ function hostError(code: HostErrorCode) {
 
 async function startContract(
   env: TestEnvironment,
-  factory: FakeRuntimeFactory,
-  publishLiveReasoning = false
+  factory: FakeRuntimeFactory
 ): Promise<{ host: PiHostService; server: LocalHostServer; port: number }> {
-  const host = new PiHostService({ ...configFor(env, factory), publishLiveReasoning });
+  const host = hostFor(env, factory);
   const server = new LocalHostServer({ host, token: TOKEN });
   const address = await server.listen();
   return { host, server, port: address.port };
@@ -664,7 +663,7 @@ test('unsupported typed interaction input is rejected as plain prompt text', { s
 test('live frames are ephemeral and never enter the durable read', { skip: needsPi }, async (t) => {
   const env = await createTestEnvironment();
   const factory = new FakeRuntimeFactory({ sessionId: env.sessionId, entries: [] });
-  const { host, server, port } = await startContract(env, factory, true);
+  const { host, server, port } = await startContract(env, factory);
   t.after(async () => {
     await server.close();
     await host.close();

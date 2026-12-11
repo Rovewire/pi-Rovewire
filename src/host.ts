@@ -66,7 +66,6 @@ export interface PiHostConfig {
   thinking?: string;
   tools?: string[];
   publishReasoning?: boolean;
-  publishLiveReasoning?: boolean;
   leaseTtlMs?: number;
   runtimeFactory?: RuntimeFactory;
   now?: () => Date;
@@ -1416,9 +1415,7 @@ export class PiHostService {
     this.liveFrames.set(sessionId, []);
     if (profileDigest) this.runtimeProfiles.set(sessionId, profileDigest);
     const unsubscribe = runtime.onEvent((record) => {
-      const event = projectLive(record, Date.now(), {
-        publishReasoning: this.config.publishLiveReasoning === true || this.config.publishReasoning === true
-      });
+      const event = projectLive(record);
       if (!event) return;
       const buffer = this.liveHints.get(sessionId) ?? [];
       buffer.push(event);
