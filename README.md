@@ -271,6 +271,11 @@ model.
   position. Each read drains the live buffer once, so a reconnecting reader
   cannot duplicate streamed fragments; canonical history remains the source of
   truth.
+- **Interactive input (approved design).** A separate optional capability adds a
+  verified attachment channel, optimistic send with live thinking/text/tool
+  frames, and host-served slash/`@` catalogs. Durable history stays final-only;
+  transient frames remain uncursored hints. See the Rovewire design note
+  `docs/design/dsh2pi-interaction-and-streaming.md`. Not implemented.
 - **Append-only history.** A later `context_edit` is reported as a
   `pi.context_edit.v1` host event and never rewrites the content already
   published at an earlier position.
@@ -328,6 +333,9 @@ implementation.
   default.
 - Old peers that do not select the capability remain compatible; the connector
   reports the host as unavailable rather than synthesizing an empty catalog.
+- The separate interactive capability (attachments, optimistic send with live
+  streaming, and remote slash/`@` pass-through) is approved design and not
+  implemented; it does not change the `host_session_v1` contract.
 
 ## Repository layout
 

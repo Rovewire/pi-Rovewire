@@ -200,6 +200,12 @@ directory. It does not write into Pi's global configuration.
   journal or outbox, and are lost on restart. `live` serves them by checkpoint.
 - Token-level durable streaming is rejected by profile validation
   (`streaming` must be `final_only`).
+- **Interactive session surfaces (approved design).** A separate optional
+  capability requires an independent attachment channel with length and
+  SHA-256 verification and staged host paths, optimistic send with `host_live`
+  thinking/text/tool frames, and host-served slash-command and `@`-reference
+  catalogs with ordered structured-segment submission. Durable history stays
+  final-only; this surface is not implemented.
 
 ### Projection
 
