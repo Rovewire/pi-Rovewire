@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { buildArgs } from '../src/pi/rpc.js';
+import { buildArgs, PiRpcProcess } from '../src/pi/rpc.js';
 import { RpcPiRuntime } from '../src/pi/runtime.js';
 import { HostError } from '../src/errors.js';
 
@@ -57,4 +57,25 @@ test('opening a Pi runtime explains missing CLI paths and startup failures', asy
   const brokenScript = join(root, 'broken.js');
   await writeFile(brokenScript, 'process.exit(42);');
   await assert.rejects(open(brokenScript), expected(brokenScript, /failed to start.*exit code 42/));
+});
+
+test('Pi must echo the command as well as the RPC id and a boolean verdict', async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), 'pi-rovewire-verdict-'));
+  const cli = join(cwd, 'fixture.cjs');
+  await writeFile(cli, [
+    "require('node:readline').createInterface({input: process.stdin}).on('line', line => {",
+    "  const {id, type} = JSON.parse(line);",
+    "  console.log('null');",
+    "  console.log(JSON.stringify({type: 'response', id, command: type === 'compact' ? 'prompt' : type,",
+    "    success: type === 'steer' ? 'true' : true, data: {disposition:'queued'}}));",
+    "});"
+  ].join('\n'));
+  const rpc = new PiRpcProcess({ cli, cwd });
+  t.after(async () => {
+    await rpc.close();
+    await rm(cwd, { recursive: true, force: true, maxRetries: 3 });
+  });
+  await assert.rejects(rpc.compact(), /malformed Pi response/);
+  await assert.rejects(rpc.queue('steer', 'next'), /malformed Pi response/);
+  assert.deepEqual(await rpc.queue('follow_up', 'next'), { disposition: 'queued' });
 });

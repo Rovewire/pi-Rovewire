@@ -1,5 +1,5 @@
 import { stat } from 'node:fs/promises';
-import { exchange, page, respond, row, state, Rejection } from './session-exchange.js';
+import { alias, exchange, page, respond, row, state, Rejection } from './session-exchange.js';
 import { projectPi, LiveWindow } from './pi-exchange.js';
 import { loadAttachments, withAttachmentContext, type AttachedFile } from './attachments.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -209,6 +209,7 @@ export class PiHostService {
   private readonly lease: SessionLease;
   private readonly outbox: Outbox;
   private readonly factory: RuntimeFactory;
+  private readonly managing = new Set<string>();
   private readonly activeAttempts = new Map<string, string>();
   private readonly attemptSettleBaselines = new Map<string, number>();
   private readonly inflightSubmits = new Set<Promise<unknown>>();
@@ -454,7 +455,7 @@ export class PiHostService {
       binding.import_started_at ??= this.now().toISOString();
     }
     if (mode === 'continue') {
-      if (this.activeAttempts.has(sessionId)) {
+      if (this.activeAttempts.has(sessionId) || this.managing.has(sessionId)) {
         throw new HostError('busy', 'a submit is already active for this session');
       }
       const requested = request.attestation;
@@ -756,6 +757,32 @@ export class PiHostService {
       const session = x.target.session_id;
       const binding = await this.requireBinding(peer, session);
       if (binding.workspace_id !== x.target.workspace_id) throw new Rejection('grant_denied');
+      if (x.op === 'message.submit') {
+        const mode = x.body.mode;
+        const blocks = x.body.content;
+        const attempt = x.if_match?.attempt_id;
+        if ((mode !== 'steer' && mode !== 'follow_up') || !Array.isArray(blocks) || blocks.length !== 1 ||
+            !row(blocks[0]) || blocks[0].type !== 'text' || typeof blocks[0].text !== 'string' ||
+            !blocks[0].text.trim() || /^[!/]/.test(blocks[0].text.trimStart()) || blocks[0].text.includes('[rovewire-ref:') ||
+            typeof attempt !== 'string' || !attempt) throw new Rejection('unsupported_semantics');
+        if (binding.write_peer !== peer || !this.canContinue(peer, this.workspaceById(binding.workspace_id))) {
+          throw new Rejection('grant_denied');
+        }
+        const runtime = this.runtimes.get(session);
+        if (attempt !== this.activeAttempts.get(session) || !runtime) throw new Rejection('stale_revision');
+        if (!runtime.queue) throw new Rejection('unsupported_capability');
+        await this.lease.assertOwned(session, this.owner);
+        const current = await runtime.state();
+        if (current.session_id !== binding.native_session_id || !current.is_streaming || current.is_compacting ||
+            runtime !== this.runtimes.get(session) || attempt !== this.activeAttempts.get(session) ||
+            runtime.settlementCount() !== this.attemptSettleBaselines.get(session)) throw new Rejection('stale_revision');
+        const result = await runtime.queue(mode, blocks[0].text).catch(() => { throw new Rejection('outcome_unknown'); });
+        if (!row(result) || (result.disposition !== 'queued' && result.disposition !== 'handled')) {
+          throw new Rejection('outcome_unknown');
+        }
+        return { receipt_id: x.request_id, client_message_id: x.body.client_message_id, mode,
+          target_attempt_id: attempt, disposition: result.disposition, state: result.disposition === 'queued' ? 'queued' : 'completed' };
+      }
       if (x.op === 'live.baseline' || x.op === 'live.pull') {
         for (const [id, win] of this.windows) if (win.expired) this.windows.delete(id);
         if (!this.windows.has(session) && this.windows.size >= 16) throw new Rejection('rate_limited');
@@ -763,9 +790,12 @@ export class PiHostService {
         this.windows.set(session, live);
         return x.op === 'live.baseline' ? live.baseline() : live.pull(x.body);
       }
-      if (['session.resume', 'session.rename', 'model.list', 'model.select'].includes(x.op)) {
+      if (['session.resume', 'session.rename', 'model.list', 'model.select', 'context.compact'].includes(x.op)) {
         const workspace = this.workspaceById(binding.workspace_id);
         if (!this.canContinue(peer, workspace) || binding.write_peer !== peer) throw new Rejection('grant_denied');
+        const instructions = x.body.instructions;
+        if (x.op === 'context.compact' && (x.body.expected_range !== undefined ||
+            (instructions !== undefined && typeof instructions !== 'string'))) throw new Rejection('unsupported_semantics');
         const title = x.body.title;
         const model = x.body.model;
         if (x.op === 'session.rename' && (typeof title !== 'string' || !title || title !== sanitizeTitle(title))) {
@@ -800,17 +830,47 @@ export class PiHostService {
           }
         }
         if (x.op !== 'session.resume') {
-          if (current.is_streaming || current.is_compacting || this.activeAttempts.has(session)) throw new Rejection('session_busy');
-          if (x.op === 'session.rename' && typeof title === 'string' && runtime.rename) await runtime.rename(title);
-          else if (x.op === 'model.select' && row(model) && runtime.selectModel) {
-            await runtime.selectModel(String(model.provider), String(model.model_id));
-          } else throw new Rejection('unsupported_capability');
-          current = await runtime.state();
-          if (current.session_id !== binding.native_session_id ||
-              (x.op === 'session.rename' && current.session_name !== title) ||
-              (row(model) && (current.provider !== model.provider || current.model !== model.model_id))) {
-            throw new Rejection('outcome_unknown');
+          if (current.is_streaming || current.is_compacting || this.activeAttempts.has(session) || this.managing.has(session)) {
+            throw new Rejection('session_busy');
           }
+          this.managing.add(session);
+          try {
+            if (x.op === 'context.compact') {
+              if (!runtime.compact) throw new Rejection('unsupported_capability');
+              if (current.pending_message_count) throw new Rejection('session_busy');
+              const before = await runtime.entries();
+              if (!before.leafId) throw new Rejection('unsupported_semantics');
+              const branch = selectActiveBranch(before.entries, before.leafId);
+              if (branch.at(-1)?.type === 'compaction') throw new Rejection('unsupported_semantics');
+              // Match the persisted boundary to this RPC before acknowledging completion.
+              try {
+                const result = await runtime.compact(typeof instructions === 'string' ? instructions : undefined);
+                const after = await runtime.entries(before.leafId);
+                const boundary = after.entries.find(e => e.id === after.leafId && e.type === 'compaction');
+                if (!row(result) || !boundary?.id || boundary.parentId !== before.leafId ||
+                    !boundary.firstKeptEntryId || !branch.some(e => e.id === boundary.firstKeptEntryId) ||
+                    boundary.firstKeptEntryId !== result.firstKeptEntryId || boundary.summary !== result.summary ||
+                    typeof result.summary !== 'string' || typeof result.tokensBefore !== 'number' ||
+                    !Number.isSafeInteger(result.tokensBefore) || result.tokensBefore < 0 ||
+                    boundary.tokensBefore !== result.tokensBefore ||
+                    (await runtime.state()).session_id !== binding.native_session_id) throw new Rejection('outcome_unknown');
+                const id = alias(x.target.binding_id, boundary.id);
+                return { receipt: { receipt_id: x.request_id, state: 'completed', entity_id: id },
+                  compaction: { id, phase: 'completed', first_kept: alias(x.target.binding_id, boundary.firstKeptEntryId),
+                    tokens_before: String(result.tokensBefore), summary_availability: 'restricted' } };
+              } catch { throw new Rejection('outcome_unknown'); }
+            }
+            if (x.op === 'session.rename' && typeof title === 'string' && runtime.rename) await runtime.rename(title);
+            else if (x.op === 'model.select' && row(model) && runtime.selectModel) {
+              await runtime.selectModel(String(model.provider), String(model.model_id));
+            } else throw new Rejection('unsupported_capability');
+            current = await runtime.state();
+            if (current.session_id !== binding.native_session_id ||
+                (x.op === 'session.rename' && current.session_name !== title) ||
+                (row(model) && (current.provider !== model.provider || current.model !== model.model_id))) {
+              throw new Rejection('outcome_unknown');
+            }
+          } finally { this.managing.delete(session); }
         }
         return { receipt: { receipt_id: x.request_id, state: 'completed' },
           session: { state: current.is_streaming || current.is_compacting ? 'busy' : 'idle',
@@ -1015,7 +1075,7 @@ export class PiHostService {
       attempt_id: requestId
     });
     const attemptId = record.attempt_id as string;
-    if (this.activeAttempts.has(sessionId)) {
+    if (this.activeAttempts.has(sessionId) || this.managing.has(sessionId)) {
       await this.journal.remove(peer, sessionId, requestId);
       throw new HostError('busy', 'another attempt is already active for this session');
     }
