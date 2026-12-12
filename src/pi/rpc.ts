@@ -220,6 +220,15 @@ export class PiRpcProcess extends EventEmitter {
     }
   }
 
+  async stats(): Promise<unknown> {
+    return this.command({ type: 'get_session_stats' }, 10000);
+  }
+
+  async answer(input: Record<string, unknown>): Promise<void> {
+    if (input.type !== 'extension_ui_response') throw new HostError('invalid_request', 'Expected a dialog response');
+    await this.write(JSON.stringify(input) + '\n');
+  }
+
   async queue(mode: 'steer' | 'follow_up', message: string): Promise<unknown> {
     return this.command({ type: mode, message }, 10000);
   }

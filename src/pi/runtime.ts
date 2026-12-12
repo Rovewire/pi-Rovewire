@@ -5,6 +5,8 @@ import type { PiRpcRecord, PiSessionEntry, PiSessionState } from '../types.js';
 import { PiRpcProcess, type PiProcessOptions } from './rpc.js';
 
 export interface PiRuntime {
+  answer?(input: Record<string, unknown>): Promise<void>;
+  stats?(): Promise<unknown>;
   queue?(mode: 'steer' | 'follow_up', message: string): Promise<unknown>;
   compact?(instructions?: string): Promise<unknown>;
   rename?(name: string): Promise<void>;
@@ -87,6 +89,8 @@ export class RpcPiRuntime implements PiRuntime {
     }
   }
 
+  answer(input: Record<string, unknown>) { return this.process.answer(input); }
+  stats() { return this.process.stats(); }
   queue(mode: 'steer' | 'follow_up', message: string) { return this.process.queue(mode, message); }
   compact(instructions?: string) { return this.process.compact(instructions); }
   rename(name: string) { return this.process.setSessionName(name); }

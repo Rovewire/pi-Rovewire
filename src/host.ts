@@ -31,6 +31,7 @@ import {
   sanitizeTitle,
   toSummary
 } from './pi/discovery.js';
+import { PiDialogs } from './pi/dialogs.js';
 import { RpcPiRuntime, type OpenRuntimeOptions, type PiRuntime, type RuntimeFactory } from './pi/runtime.js';
 import type { HostDescribe, HostInputCandidate, HostInputKind, HostLive, HostLiveFrame, PiRuntimeStatus } from './protocol.js';
 import { fileCandidates, resolveReferences } from './pi/references.js';
@@ -209,6 +210,7 @@ export class PiHostService {
   private readonly lease: SessionLease;
   private readonly outbox: Outbox;
   private readonly factory: RuntimeFactory;
+  private readonly dialogs = new WeakMap<PiRuntime, PiDialogs>();
   private readonly managing = new Set<string>();
   private readonly activeAttempts = new Map<string, string>();
   private readonly attemptSettleBaselines = new Map<string, number>();
@@ -757,6 +759,55 @@ export class PiHostService {
       const session = x.target.session_id;
       const binding = await this.requireBinding(peer, session);
       if (binding.workspace_id !== x.target.workspace_id) throw new Rejection('grant_denied');
+      if (x.op === 'interaction.respond' || x.op === 'extension.invoke' ||
+          (x.op === 'state.read' && Array.isArray(x.body.keys) && x.body.keys.includes('session.interactions'))) {
+        if (binding.write_peer !== peer || !this.canContinue(peer, this.workspaceById(binding.workspace_id))) {
+          throw new Rejection('grant_denied');
+        }
+        const runtime = this.runtimes.get(session);
+        if (!runtime) throw new Rejection('interaction_expired');
+        await this.lease.assertOwned(session, this.owner);
+        const current = await runtime.state();
+        if (runtime !== this.runtimes.get(session) || current.session_id !== binding.native_session_id) {
+          throw new Rejection('stale_revision');
+        }
+        if (x.op === 'extension.invoke') {
+          if (!runtime.stats || x.body.namespace !== 'rovewire.pi.stats' || x.body.action !== 'read' ||
+              x.body.version !== 1 || !row(x.body.value) || Object.keys(x.body.value).length) {
+            throw new Rejection('unsupported_semantics');
+          }
+          const stats = await runtime.stats();
+          if (!row(stats) || stats.sessionId !== current.session_id || !row(stats.tokens)) throw new Rejection('adaptation_incomplete');
+          const count = (n: unknown) => {
+            if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 0) throw new Rejection('adaptation_incomplete');
+            return String(n);
+          };
+          return { receipt: { receipt_id: x.request_id, state: 'completed' },
+            value: { user_messages: count(stats.userMessages), assistant_messages: count(stats.assistantMessages),
+              tool_calls: count(stats.toolCalls), tool_results: count(stats.toolResults), total_messages: count(stats.totalMessages),
+              tokens: { input: count(stats.tokens.input), output: count(stats.tokens.output),
+                cache_read: count(stats.tokens.cacheRead), cache_write: count(stats.tokens.cacheWrite), total: count(stats.tokens.total) } } };
+        }
+        const dialogs = this.dialogs.get(runtime);
+        if (!dialogs || !runtime.answer) throw new Rejection('unsupported_capability');
+        const scope = alias(peer, session, x.target.binding_id);
+        const attempt = this.activeAttempts.get(session);
+        if (x.op === 'state.read') {
+          if (!Array.isArray(x.body.control_grants) || !x.body.control_grants.includes('interaction.respond') ||
+              !Array.isArray(x.body.keys) || x.body.keys.some(k => !['session.state','session.interactions'].includes(k))) {
+            throw new Rejection('unsupported_semantics');
+          }
+          const result: Record<string, unknown> = { projections: [], truncated: false };
+          if (x.body.keys.includes('session.state')) {
+            const info = await runtime.state();
+            Object.assign(result, state({ ...x, body: {} }, info.is_streaming, String(info.message_count ?? 0)));
+          }
+          return { ...result, pending: dialogs.list(scope, this.activeAttempts.get(session)) };
+        }
+        const input = dialogs.take(scope, attempt, x);
+        try { await runtime.answer(input); } catch { throw new Rejection('outcome_unknown'); }
+        return { receipt: { receipt_id: x.request_id, state: 'accepted', entity_id: x.body.interaction_id } };
+      }
       if (x.op === 'message.submit') {
         const mode = x.body.mode;
         const blocks = x.body.content;
@@ -1297,6 +1348,10 @@ export class PiHostService {
       }
       throw new HostError('conflict', 'the target run is no longer streaming');
     }
+    if (this.activeAttempts.get(sessionId) !== attemptId || this.runtimes.get(sessionId) !== runtime ||
+        runtime.settlementCount() !== baseline) {
+      throw new HostError('conflict', 'the active run changed while checking cancellation');
+    }
     const settledPromise = runtime.waitForSettled(30_000, baseline);
     settledPromise.catch(() => undefined);
     try {
@@ -1673,7 +1728,11 @@ export class PiHostService {
     this.liveHints.set(sessionId, []);
     this.liveFrames.set(sessionId, []);
     if (profileDigest) this.runtimeProfiles.set(sessionId, profileDigest);
+    const dialogs = new PiDialogs();
+    this.dialogs.set(runtime, dialogs);
     const unsubscribe = runtime.onEvent((record) => {
+      if (this.runtimes.get(sessionId) !== runtime) return;
+      dialogs.capture(record, this.activeAttempts.get(sessionId));
       this.windows.get(sessionId)?.push(record, this.config.publishReasoning === true);
       const event = projectLive(record);
       if (!event) return;
