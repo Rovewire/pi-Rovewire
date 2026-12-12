@@ -380,3 +380,11 @@ Licensed under the [Apache License, Version 2.0](LICENSE). See `LICENSE` for the
 full text.
 
 Copyright the Rovewire project contributors.
+
+## Experimental session revision 2
+
+Use the matching Node Core Gateway with the Pi bridge explicitly enabled. Keep the legacy transport available. The authenticated local `host_exchange` path imports the active branch, serves bounded live previews and handles session management. The Gateway owns public IDs, grants, durable receipts and resume watermarks. Model changes are restricted to the operator selection and require observed state. Commands and reordered media are refused on a plain prompt route. Custom extension payloads, tool arguments and native private state are withheld. The output remains a partial projection.
+
+Use a discovered command ID and text arguments for explicit command invocation. Streaming text guidance and follow-up requests require the current attempt ID. A queued acknowledgment does not establish delivery. Manual compaction reads back the native boundary and returns scoped identifiers. Unsupported ranges and busy sessions are refused. A provider timeout can leave the result unknown.
+
+Run `npm run typecheck`, `npm test` and `npm run build`. Set `PI_ROVEWIRE_REAL=1` for `npm run test:real` with the isolated provider. To test another compatible installation, set both `PI_ROVEWIRE_CLI` and `PI_ROVEWIRE_PACKAGE`. Discovery can resolve the original SessionManager module directly for the checked 1.8.0 and 1.10.0 package layouts. Other distributions retain their public entry.

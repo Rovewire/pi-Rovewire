@@ -28,6 +28,7 @@ export interface PiProcessOptions {
 }
 
 interface Pending {
+  command: string;
   resolve: (data: unknown) => void;
   reject: (error: Error) => void;
   timer: NodeJS.Timeout;
@@ -219,12 +220,42 @@ export class PiRpcProcess extends EventEmitter {
     }
   }
 
+  async stats(): Promise<unknown> {
+    return this.command({ type: 'get_session_stats' }, 10000);
+  }
+
+  async answer(input: Record<string, unknown>): Promise<void> {
+    if (input.type !== 'extension_ui_response') throw new HostError('invalid_request', 'Expected a dialog response');
+    await this.write(JSON.stringify(input) + '\n');
+  }
+
+  async queue(mode: 'steer' | 'follow_up', message: string): Promise<unknown> {
+    return this.command({ type: mode, message }, 10000);
+  }
+
+  async compact(instructions?: string): Promise<unknown> {
+    return this.command({ type: 'compact', ...(instructions !== undefined ? { customInstructions: instructions } : {}) }, 30000);
+  }
+
   async abort(timeoutMs = 30000): Promise<void> {
     await this.command({ type: 'abort' }, timeoutMs);
   }
 
   async switchSession(sessionPath: string, timeoutMs = 15000): Promise<void> {
     await this.command({ type: 'switch_session', sessionPath }, timeoutMs);
+  }
+
+  async availableModels(): Promise<{ provider: string; model_id: string }[]> {
+    const data = await this.command({ type: 'get_available_models' }, 15000) as { models?: unknown };
+    if (!Array.isArray(data?.models) || !data.models.every(isModel)) {
+      throw new HostError('execution_failed', 'Invalid Pi model directory');
+    }
+    // Native model descriptors may carry headers and provider URLs.
+    return data.models.map(({ provider, id }) => ({ provider, model_id: id }));
+  }
+
+  async selectModel(provider: string, modelId: string): Promise<void> {
+    await this.command({ type: 'set_model', provider, modelId }, 15000);
   }
 
   async setSessionName(name: string, timeoutMs = 15000): Promise<void> {
@@ -288,7 +319,7 @@ export class PiRpcProcess extends EventEmitter {
         this.pending.delete(id);
         reject(new HostError('execution_failed', `timed out waiting for ${String(command.type)}`));
       }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, { command: String(command.type), resolve, reject, timer });
       this.write(framed).catch((error) => {
         clearTimeout(timer);
         this.pending.delete(id);
@@ -321,6 +352,10 @@ export class PiRpcProcess extends EventEmitter {
       let record: PiRpcRecord;
       try {
         record = JSON.parse(line) as PiRpcRecord;
+        if (!record || typeof record.type !== 'string') {
+          this.emit('protocol_error', 'Expected a typed Pi event');
+          continue;
+        }
       } catch {
         this.emit('protocol_error', line.slice(0, 200));
         continue;
@@ -337,6 +372,12 @@ export class PiRpcProcess extends EventEmitter {
       if (pending) {
         this.pending.delete(response.id as string);
         clearTimeout(pending.timer);
+        if (response.command !== pending.command || typeof response.success !== 'boolean' ||
+            (response.success ? response.error !== undefined : typeof response.error !== 'string')) {
+          // A malformed response cannot prove rejection or authorize a retry.
+          pending.reject(new HostError('execution_failed', 'Uncorrelated or malformed Pi response'));
+          return;
+        }
         if (response.success) pending.resolve(response.data);
         else {
           const error = new HostError(

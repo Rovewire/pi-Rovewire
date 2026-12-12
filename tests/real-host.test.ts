@@ -195,6 +195,24 @@ test(
     // Imported history is projected without system/private content.
     const imported = await host.read('desktop', opened.session_id, 0, 64);
     assert.deepEqual(imported.gaps, []);
+    const r2 = (op: string, body: object) => host.exchange('desktop', {
+      method: 'host_exchange', revision: 2, op,
+      request_id: '6b968cd8-2440-43dd-8f98-25202035200c',
+      target: { session_id: opened.session_id, binding_id: 'test-binding', workspace_id: 'ws-real' }, body
+    });
+    const requestsBeforeManagement = mock.requestCount;
+    assert.match(JSON.stringify(await r2('session.resume', {})), /completed/);
+    assert.match(JSON.stringify(await r2('session.rename', { title: 'R2 sample' })), /R2 sample/);
+    const selected = { provider: PROVIDER_ID, model_id: MODEL_ID };
+    const models = await r2('model.list', {}) as { result: { models: object[] } };
+    assert.deepEqual(models.result.models, [selected]);
+    assert.match(JSON.stringify(await r2('model.select', { model: selected, scope: 'session' })), /effective/);
+    assert.match(JSON.stringify(await r2('model.select', { model: { ...selected, model_id: 'other' }, scope: 'session' })), /grant_denied/);
+    assert.equal(mock.requestCount, requestsBeforeManagement);
+    const r2History = await r2('sync.pull', { after: '0', limit: 256 });
+    assert.match(JSON.stringify(r2History), /A4 setup reply/);
+    const baseline = await r2('live.baseline', {}) as { result: { epoch: string } };
+    assert.ok(baseline.result.epoch);
     const importedText = imported.events
       .filter((entry) => entry.event.type === 'agent_output')
       .map((entry) => (entry.event.type === 'agent_output' ? entry.event.text : ''))
@@ -232,6 +250,11 @@ test(
       'the real Pi RPC passes the image to the local model provider');
     assert.ok(mock.requests.some(request => JSON.stringify(request.body).includes(note.toString())),
       'the real Pi RPC includes verified UTF-8 attachment text');
+    const r2First = JSON.stringify(await r2('sync.pull', { after: '0', limit: 256 }));
+    assert.doesNotMatch(r2First, /ATTACHMENT_TEXT_FROM_VERIFIED_DISK/);
+    assert.match(r2First, /message.committed/);
+    const frames = await r2('live.pull', { epoch: baseline.result.epoch, after: '0', limit: 256 });
+    assert.match(JSON.stringify(frames), /content.delta/);
     const projectedAfterFirst = await host.read('desktop', opened.session_id, 0, 256);
     assert.doesNotMatch(JSON.stringify(projectedAfterFirst.events), /ATTACHMENT_TEXT_FROM_VERIFIED_DISK/);
     const second = await host.submit(

@@ -21,3 +21,12 @@ test('keeps ordinary text and URLs readable', () => {
   assert.equal(sanitizeTitle('fix the parser bug'), 'fix the parser bug');
   assert.equal(sanitizeTitle('https://example.com/docs'), 'https://example.com/docs');
 });
+
+test('the versioned discovery path resolves the public SessionManager identity', async () => {
+  const { pathToFileURL } = await import('node:url');
+  const { loadSessionManager, resolvePiPackageEntry } = await import('../src/pi/discovery.js');
+  const entry = process.env.PI_ROVEWIRE_PACKAGE ?? resolvePiPackageEntry();
+  const manager = await loadSessionManager(entry);
+  const full = await import(pathToFileURL(entry).href);
+  assert.equal(manager, full.SessionManager);
+});

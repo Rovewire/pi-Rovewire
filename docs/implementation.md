@@ -322,3 +322,11 @@ directory. It does not write into Pi's global configuration.
 - The real Pi tests use an isolated temp workspace, agent dir, session dir, a
   mock OpenAI provider, `--offline`, and the isolation flags. They are skipped
   unless `PI_ROVEWIRE_REAL=1`.
+
+## Opt-in R2 controls
+
+Configure the matching Gateway bridge and grant `interaction.respond` or `extension.invoke` separately through `ROVEWIRE_R2_CONTROL_GRANTS`. Each entry names an exact `peer`, `host`, `workspace` and `operations` array. Use the advertised Pi host reference. Existing peer continuation and runtime ownership checks still apply.
+
+Read `session.interactions` explicitly on the active binding. Confirm uses a boolean, select uses a choice ID, and input or editor uses text. To dismiss a dialog send `decision="cancel"`. Return the exact `interaction_id` and `revision`. A successful write to `extension_ui_response` means accepted. Only the consuming extension can demonstrate what it received. Changing runtime or attempt invalidates the old handles. Recovery never reconstructs a callback from history.
+
+`extension.invoke` permits only `rovewire.pi.stats` version 1, action `read`, empty object value. It exposes session counters from `get_session_stats` after checking the returned session ID. Cancellation requires a separate request ID on the public wire. The local bridge uses the original attempt as submission key and checks aborted settlement before reporting cancellation.

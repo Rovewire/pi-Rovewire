@@ -1,7 +1,6 @@
-import { createRequire } from 'node:module';
 import { readFile, readdir, stat } from 'node:fs/promises';
-import { isAbsolute, join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { boundedText, oneLine, safeLabel } from '../canonical.js';
 import { HostError } from '../errors.js';
 import type { PiSessionEntry, PiSessionFile, PiSessionSummary } from '../types.js';
@@ -29,11 +28,30 @@ interface SessionManagerModule {
 
 let cached: { key: string; manager: SessionManagerLike } | undefined;
 
+// Loading the entire interactive CLI on the first catalog call can consume
+// the bridge deadline. Use only the exact module re-exported by pinned builds.
+async function managerEntry(entry: string): Promise<string> {
+  const dist = dirname(entry);
+  if (basename(entry) !== 'index.js' || basename(dist) !== 'dist') return entry;
+  try {
+    const manifest = JSON.parse(await readFile(join(dist, '..', 'package.json'), 'utf8'));
+    if (manifest.name !== '@earendil-works/pi-coding-agent' ||
+        !['1.8.0', '1.10.0'].includes(manifest.version)) return entry;
+    const source = await readFile(entry, 'utf8');
+    const exported = /export\s*\{[^}]*\bSessionManager\b[^}]*\}\s*from\s*["']\.\/core\/session-manager\.js["']/;
+    const manager = join(dist, 'core', 'session-manager.js');
+    if (exported.test(source) && (await stat(manager)).isFile()) return manager;
+  } catch {
+    // Other distributions and custom package entries use the public entry.
+  }
+  return entry;
+}
+
 export async function loadSessionManager(packageEntry?: string): Promise<SessionManagerLike> {
   const key = packageEntry ?? 'auto';
   if (cached?.key === key) return cached.manager;
   const entry = packageEntry ?? resolvePiPackageEntry();
-  const module = (await import(pathToFileURL(entry).href)) as unknown as SessionManagerModule;
+  const module = (await import(pathToFileURL(await managerEntry(entry)).href)) as unknown as SessionManagerModule;
   if (!module.SessionManager) {
     throw new HostError('gateway_unavailable', 'Pi package does not export SessionManager');
   }
@@ -43,8 +61,7 @@ export async function loadSessionManager(packageEntry?: string): Promise<Session
 
 export function resolvePiPackageEntry(): string {
   try {
-    const require = createRequire(import.meta.url);
-    return require.resolve('@earendil-works/pi-coding-agent');
+    return fileURLToPath(import.meta.resolve('@earendil-works/pi-coding-agent'));
   } catch {
     throw new HostError(
       'gateway_unavailable',
