@@ -106,7 +106,8 @@ test(
     t.after(async () => {
       if (child && child.exitCode === null) child.kill('SIGKILL');
       await mock.close();
-      await rm(root, { recursive: true, force: true });
+      // Windows can retain the subprocess working directory briefly after exit.
+      await rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
     });
 
     await writeFile(

@@ -1,3 +1,6 @@
+import { stat } from 'node:fs/promises';
+import { exchange, page, respond, row, state, Rejection } from './session-exchange.js';
+import { projectPi, LiveWindow } from './pi-exchange.js';
 import { loadAttachments, withAttachmentContext, type AttachedFile } from './attachments.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { isAbsolute, join, resolve } from 'node:path';
@@ -192,6 +195,11 @@ export class PiHostService {
   readonly displayName: string;
   private readonly owner: string;
   private readonly runtimes = new Map<string, PiRuntime>();
+  // Reuse the active branch only while the native file and binding are unchanged.
+  private readonly historyCache = new Map<string, {
+    stamp: string; entries: ReturnType<typeof selectActiveBranch>; bytes: number;
+  }>();
+  private readonly windows = new Map<string, LiveWindow>();
   private readonly liveHints = new Map<string, LiveEvent[]>();
   private readonly liveFrames = new Map<string, BufferedLive[]>();
   private liveSequence = 0;
@@ -740,6 +748,108 @@ export class PiHostService {
       native_session_id: binding.native_session_id,
       workspace_id: binding.workspace_id
     };
+  }
+
+  async exchange(peer: string, input: unknown): Promise<object> {
+    const x = exchange(input);
+    return respond(x, async () => {
+      const session = x.target.session_id;
+      const binding = await this.requireBinding(peer, session);
+      if (binding.workspace_id !== x.target.workspace_id) throw new Rejection('grant_denied');
+      if (x.op === 'live.baseline' || x.op === 'live.pull') {
+        for (const [id, win] of this.windows) if (win.expired) this.windows.delete(id);
+        if (!this.windows.has(session) && this.windows.size >= 16) throw new Rejection('rate_limited');
+        const live = this.windows.get(session) ?? new LiveWindow();
+        this.windows.set(session, live);
+        return x.op === 'live.baseline' ? live.baseline() : live.pull(x.body);
+      }
+      if (['session.resume', 'session.rename', 'model.list', 'model.select'].includes(x.op)) {
+        const workspace = this.workspaceById(binding.workspace_id);
+        if (!this.canContinue(peer, workspace) || binding.write_peer !== peer) throw new Rejection('grant_denied');
+        const title = x.body.title;
+        const model = x.body.model;
+        if (x.op === 'session.rename' && (typeof title !== 'string' || !title || title !== sanitizeTitle(title))) {
+          throw new Rejection('invalid_request');
+        }
+        if (x.op === 'model.select' && (x.body.scope !== 'session' || !row(model) ||
+            Object.keys(model).length !== 2 || typeof model.provider !== 'string' || typeof model.model_id !== 'string')) {
+          throw new Rejection('unsupported_semantics');
+        }
+        const offset = x.body.page ?? '0';
+        if (typeof offset !== 'string' || !/^(0|[1-9][0-9]{0,6})$/.test(offset)) throw new Rejection('stale_cursor');
+        const profile = this.parseProfile(binding.profile ? canonicalJson(binding.profile) : undefined, workspace.id);
+        await this.ensureWriteLease(binding);
+        const runtime = await this.ensureRuntime(binding, profile.profile, profile.digest);
+        let current = await runtime.state();
+        if (current.session_id !== binding.native_session_id) throw new Rejection('grant_denied');
+        if (x.op === 'model.list' || x.op === 'model.select') {
+          if (!runtime.models) throw new Rejection('unsupported_capability');
+          const choices = (await runtime.models()).filter(m =>
+            (!this.config.provider || this.config.provider === m.provider) &&
+            (!this.config.model || this.config.model === m.model_id) &&
+            (!profile.profile.model || (profile.profile.model.provider === m.provider && profile.profile.model.id === m.model_id)));
+          if (x.op === 'model.list') {
+            const start = Number(offset);
+            if (start > choices.length) throw new Rejection('stale_cursor');
+            const more = choices.length > start + 64;
+            return { models: choices.slice(start, start + 64), failures: [], has_more: more,
+              ...(more ? { next: String(start + 64) } : {}) };
+          }
+          if (!row(model) || !choices.some(m => m.provider === model.provider && m.model_id === model.model_id)) {
+            throw new Rejection('grant_denied');
+          }
+        }
+        if (x.op !== 'session.resume') {
+          if (current.is_streaming || current.is_compacting || this.activeAttempts.has(session)) throw new Rejection('session_busy');
+          if (x.op === 'session.rename' && typeof title === 'string' && runtime.rename) await runtime.rename(title);
+          else if (x.op === 'model.select' && row(model) && runtime.selectModel) {
+            await runtime.selectModel(String(model.provider), String(model.model_id));
+          } else throw new Rejection('unsupported_capability');
+          current = await runtime.state();
+          if (current.session_id !== binding.native_session_id ||
+              (x.op === 'session.rename' && current.session_name !== title) ||
+              (row(model) && (current.provider !== model.provider || current.model !== model.model_id))) {
+            throw new Rejection('outcome_unknown');
+          }
+        }
+        return { receipt: { receipt_id: x.request_id, state: 'completed' },
+          session: { state: current.is_streaming || current.is_compacting ? 'busy' : 'idle',
+            ...(current.session_name ? { title: sanitizeTitle(current.session_name) } : {}),
+            ...(current.model ? { model: { provider: current.provider, model_id: current.model, source: 'effective' } } : {}) } };
+      }
+      if (x.op === 'state.read') {
+        const info = await this.runtimes.get(session)?.state();
+        return state(x, info?.is_streaming, String(info?.message_count ?? 0));
+      }
+      if (x.op !== 'sync.pull') throw new Rejection('unsupported_capability');
+      const stamp = async () => {
+        const info = await stat(binding.session_file, { bigint: true });
+        return { key: [info.dev, info.ino, info.ctimeNs, info.mtimeNs, info.size].join('/'), bytes: Number(info.size) };
+      };
+      const key = JSON.stringify([peer, session, binding.native_session_id, binding.workspace_path, binding.session_file]);
+      const current = await stamp();
+      let cached = this.historyCache.get(key);
+      this.historyCache.delete(key);
+      if (cached?.stamp !== current.key) {
+        const file = await readSessionFile(binding.session_file);
+        if (file.header.id !== binding.native_session_id || !samePath(file.header.cwd, binding.workspace_path)) {
+          throw new Rejection('grant_denied');
+        }
+        if ((await stamp()).key !== current.key) throw new Rejection('stale_cursor');
+        cached = { stamp: current.key, entries: selectActiveBranch(file.entries), bytes: current.bytes };
+      }
+      if (cached.bytes <= 16 * 1024 * 1024) {
+        this.historyCache.set(key, cached);
+        let bytes = [...this.historyCache.values()].reduce((n, v) => n + v.bytes, 0);
+        for (const [old, value] of this.historyCache) {
+          if (this.historyCache.size <= 16 && bytes <= 32 * 1024 * 1024) break;
+          this.historyCache.delete(old);
+          bytes -= value.bytes;
+        }
+      }
+      return page(x, cached.entries, entry =>
+        projectPi(x.target.binding_id, entry, this.config.publishReasoning === true));
+    });
   }
 
   async live(
@@ -1356,6 +1466,8 @@ export class PiHostService {
       this.unsubscribers.clear();
       this.exitUnsubscribers.clear();
       this.runtimeProfiles.clear();
+      this.windows.clear();
+      this.historyCache.clear();
     };
     await closeRuntimes();
     for (const sessionId of [...this.leasedSessions]) {
@@ -1502,6 +1614,7 @@ export class PiHostService {
     this.liveFrames.set(sessionId, []);
     if (profileDigest) this.runtimeProfiles.set(sessionId, profileDigest);
     const unsubscribe = runtime.onEvent((record) => {
+      this.windows.get(sessionId)?.push(record, this.config.publishReasoning === true);
       const event = projectLive(record);
       if (!event) return;
       const buffer = this.liveHints.get(sessionId) ?? [];
@@ -1541,6 +1654,7 @@ export class PiHostService {
       this.runtimeProfiles.delete(sessionId);
       this.liveHints.delete(sessionId);
       this.liveFrames.delete(sessionId);
+      this.windows.delete(sessionId);
     }
   }
 

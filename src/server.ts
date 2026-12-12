@@ -194,6 +194,8 @@ export class LocalHostServer {
 
   private async dispatch(peer: string, request: HostSessionRequest): Promise<unknown> {
     switch (request.op) {
+      case 'host_exchange':
+        return this.options.host.exchange(peer, request.exchange);
       case 'describe':
         return this.options.host.describe();
       case 'input_candidates':
@@ -287,7 +289,7 @@ export class LocalHostServer {
     };
   }
 
-  private async submit(peer: string, request: Extract<HostSessionRequest, { op: 'submit' | 'submit_attached' }>): Promise<unknown> {
+  private async submit(peer: string, request: Extract<HostSessionRequest, { op: 'submit' | 'submit_attached' }>): Promise<import('./protocol.js').HostSessionResponseMap['submit']> {
     const result = await this.options.host.submit(
       peer,
       request.session_id,

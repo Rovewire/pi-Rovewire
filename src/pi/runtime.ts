@@ -5,6 +5,9 @@ import type { PiRpcRecord, PiSessionEntry, PiSessionState } from '../types.js';
 import { PiRpcProcess, type PiProcessOptions } from './rpc.js';
 
 export interface PiRuntime {
+  rename?(name: string): Promise<void>;
+  models?(): Promise<{ provider: string; model_id: string }[]>;
+  selectModel?(provider: string, id: string): Promise<void>;
   commands?(): Promise<PiCommand[]>;
   state(): Promise<PiSessionState>;
   entries(since?: string): Promise<{ entries: PiSessionEntry[]; leafId: string | null }>;
@@ -81,6 +84,10 @@ export class RpcPiRuntime implements PiRuntime {
       );
     }
   }
+
+  rename(name: string) { return this.process.setSessionName(name); }
+  models() { return this.process.availableModels(); }
+  selectModel(provider: string, id: string) { return this.process.selectModel(provider, id); }
 
   commands(): Promise<PiCommand[]> {
     return this.process.getCommands();

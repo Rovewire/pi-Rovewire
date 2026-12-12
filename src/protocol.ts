@@ -9,6 +9,7 @@ export interface HostInputCandidate {
 }
 
 export type HostSessionRequest =
+  | { op: 'host_exchange'; exchange: import('./session-exchange.js').LocalExchange }
   | { op: 'describe' }
   | { op: 'catalog' }
   | { op: 'input_candidates'; session_id: string; kind: HostInputKind; query: string }
@@ -114,6 +115,7 @@ export interface HostLive {
 }
 
 export interface HostSessionResponseMap {
+  host_exchange: object;
   describe: HostDescribe;
   input_candidates: HostInputCandidate[];
   catalog: {
@@ -150,6 +152,7 @@ export interface HostSessionResponseMap {
     gaps: string[];
     outcome?: AttemptOutcome;
   };
+  submit_attached: HostSessionResponseMap['submit'];
   live: HostLive;
   cancel: {
     cancelled: true;

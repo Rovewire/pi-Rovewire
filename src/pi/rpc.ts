@@ -227,6 +227,19 @@ export class PiRpcProcess extends EventEmitter {
     await this.command({ type: 'switch_session', sessionPath }, timeoutMs);
   }
 
+  async availableModels(): Promise<{ provider: string; model_id: string }[]> {
+    const data = await this.command({ type: 'get_available_models' }, 15000) as { models?: unknown };
+    if (!Array.isArray(data?.models) || !data.models.every(isModel)) {
+      throw new HostError('execution_failed', 'Invalid Pi model directory');
+    }
+    // Native model descriptors may carry headers and provider URLs.
+    return data.models.map(({ provider, id }) => ({ provider, model_id: id }));
+  }
+
+  async selectModel(provider: string, modelId: string): Promise<void> {
+    await this.command({ type: 'set_model', provider, modelId }, 15000);
+  }
+
   async setSessionName(name: string, timeoutMs = 15000): Promise<void> {
     await this.command({ type: 'set_session_name', name }, timeoutMs);
   }
