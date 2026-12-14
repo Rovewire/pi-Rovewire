@@ -105,6 +105,19 @@ export function projectPi(scope: string, entry: PiSessionEntry, reasoning: boole
   return rows;
 }
 
+// Pi RPC sends assistant boundaries as message records and block events as updates.
+// Project only the boundary so a full message cannot bypass the block visibility rules.
+function assistantUpdate(record: PiRpcRecord): Row | undefined {
+  if (record.type === 'message_update') {
+    return row(record.assistantMessageEvent) ? record.assistantMessageEvent : undefined;
+  }
+  if (record.type !== 'message_start' && record.type !== 'message_end') return;
+  if (!row(record.message) || record.message.role !== 'assistant') return;
+  if (record.type === 'message_start') return { type: 'start' };
+  const reason = record.message.stopReason;
+  return { type: reason === 'aborted' || reason === 'error' ? 'error' : 'done' };
+}
+
 export class LiveWindow {
   private epoch: string = randomUUID();
   private revision = 0;
@@ -147,8 +160,8 @@ export class LiveWindow {
   private frames: { value: Row; bytes: number }[] = [];
 
   push(record: PiRpcRecord, allowThinking: boolean): void {
-    if (record.type !== 'message_update' || !row(record.assistantMessageEvent)) return;
-    const u = record.assistantMessageEvent;
+    const u = assistantUpdate(record);
+    if (!u) return;
     const kind = String(u.type);
     let payload: Row = {};
     let block: string | undefined;

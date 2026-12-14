@@ -253,8 +253,16 @@ test(
     const r2First = JSON.stringify(await r2('sync.pull', { after: '0', limit: 256 }));
     assert.doesNotMatch(r2First, /ATTACHMENT_TEXT_FROM_VERIFIED_DISK/);
     assert.match(r2First, /message.committed/);
-    const frames = await r2('live.pull', { epoch: baseline.result.epoch, after: '0', limit: 256 });
-    assert.match(JSON.stringify(frames), /content.delta/);
+    const live = await r2('live.pull', { epoch: baseline.result.epoch, after: '0', limit: 256 }) as {
+      result: { frames: { kind: string; index: number; stream_id: string }[] };
+    };
+    const frames = live.result.frames;
+    assert.equal(frames[0]?.kind, 'stream.started');
+    assert.ok(frames.some(frame => frame.kind === 'content.delta'));
+    assert.equal(frames.at(-1)?.kind, 'stream.ended');
+    assert.ok(frames.every((frame, i) => frame.index === i && frame.stream_id === frames[0]!.stream_id));
+    const idle = await r2('live.baseline', {}) as { result: { active: unknown[] } };
+    assert.deepEqual(idle.result.active, []);
     const projectedAfterFirst = await host.read('desktop', opened.session_id, 0, 256);
     assert.doesNotMatch(JSON.stringify(projectedAfterFirst.events), /ATTACHMENT_TEXT_FROM_VERIFIED_DISK/);
     const second = await host.submit(

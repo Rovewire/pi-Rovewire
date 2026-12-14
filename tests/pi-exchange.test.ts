@@ -11,6 +11,55 @@ function source(allow = false) {
   return { win, start, send };
 }
 
+test('Pi RPC assistant messages bracket one live stream without publishing the source message', () => {
+  const { win, start, send } = source();
+  for (const role of ['user', 'toolResult']) {
+    win.push({ type: 'message_start', message: { role } }, false);
+    win.push({ type: 'message_end', message: { role } }, false);
+  }
+  assert.deepEqual(win.baseline(), start);
+
+  const message = { role: 'assistant', content: [{ type: 'thinking', thinking: 'private' }] };
+  win.push({ type: 'message_start', message }, false);
+  send('text_start');
+  send('text_delta', 0, { delta: 'ab' });
+  const active = win.baseline().active as { stream_id: string; next_index: number; blocks: { text: string }[] }[];
+  assert.equal(active.length, 1);
+  assert.equal(active[0]!.next_index, 3);
+  assert.deepEqual(active[0]!.blocks.map(block => block.text), ['ab']);
+  send('text_end', 0, { content: 'abc' });
+  win.push({ type: 'message_end', message: { ...message, stopReason: 'stop' } }, false);
+
+  const page = win.pull({ epoch: start.epoch, after: start.revision });
+  const frames = page.frames as { kind: string; index: number; stream_id: string; payload: object }[];
+  assert.deepEqual(frames.map(f => f.kind), [
+    'stream.started', 'content.started', 'content.delta', 'content.completed', 'stream.ended'
+  ]);
+  assert.deepEqual(frames.map(f => f.index), [0, 1, 2, 3, 4]);
+  assert.ok(frames.every(f => f.stream_id === active[0]!.stream_id));
+  assert.deepEqual(frames.at(-1)!.payload, { state: 'pending_commit' });
+  assert.doesNotMatch(JSON.stringify([active, page]), /private/);
+  assert.deepEqual(win.baseline().active, []);
+});
+
+test('Pi assistant boundaries separate tool steps, partial answers and interrupted messages', () => {
+  const { win, start } = source();
+  const outcomes = ['toolUse', 'length', 'aborted', 'error'];
+  for (const stopReason of outcomes) {
+    win.push({ type: 'message_start', message: { role: 'assistant' } }, false);
+    win.push({ type: 'message_end', message: { role: 'assistant', stopReason } }, false);
+    assert.deepEqual(win.baseline().active, []);
+  }
+  const frames = win.pull({ epoch: start.epoch, after: '0' }).frames as {
+    stream_id: string; index: number; payload: { state?: string };
+  }[];
+  assert.equal(new Set(frames.map(f => f.stream_id)).size, outcomes.length);
+  assert.deepEqual(frames.map(f => f.index), [0, 1, 0, 1, 0, 1, 0, 1]);
+  assert.deepEqual(frames.map(f => f.payload.state).filter(Boolean), [
+    'pending_commit', 'pending_commit', 'interrupted', 'interrupted'
+  ]);
+});
+
 test('Pi assistant event variants preserve ordering, enforce reasoning and argument boundaries', () => {
   for (const grant of [false, true]) {
     const { win, start, send } = source(grant);
