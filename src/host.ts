@@ -5,6 +5,7 @@ import { LiveWindows } from './live-windows.js';
 import { loadAttachments, withAttachmentContext, type AttachedFile } from './attachments.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { isAbsolute, join, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { boundedText, canonicalJson, oneLine, safeLabel, sha256Hex } from './canonical.js';
 import { decodeCheckpoint, encodeCheckpoint } from './checkpoints.js';
 import { HostError, asHostError } from './errors.js';
@@ -399,7 +400,8 @@ export class PiHostService {
       throw new HostError('grant_denied', 'session belongs to a different workspace');
     }
     const sessionId = this.localSessionId(workspace.id, request.native_session_id);
-    let binding = await this.loadBinding(sessionId);
+    const stored = await this.loadBinding(sessionId);
+    let binding = stored && { ...stored };
     if (mode === 'continue' && binding?.write_peer !== undefined && binding.write_peer !== peer) {
       throw new HostError('grant_denied', 'another peer owns continuation of this session');
     }
@@ -474,7 +476,7 @@ export class PiHostService {
       binding.write_peer = peer;
     }
     try {
-      await this.saveBinding(binding);
+      if (!isDeepStrictEqual(binding, stored)) await this.saveBinding(binding);
     } catch (error) {
       if (mode === 'continue' && !this.leasedSessions.has(sessionId)) {
         await this.lease.release(sessionId, this.owner);
@@ -1976,7 +1978,7 @@ export class PiHostService {
         content: event.detail.content,
         digest
       };
-      await atomicWrite(path, JSON.stringify(record));
+      if (!isDeepStrictEqual(record, existing)) await atomicWrite(path, JSON.stringify(record));
     }
   }
 
