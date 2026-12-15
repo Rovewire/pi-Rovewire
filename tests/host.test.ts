@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFile, readdir, rm } from 'node:fs/promises';
+import { readFile, readdir, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { HostError, type HostErrorCode } from '../src/errors.js';
 import type { LeaseAttestation } from '../src/lease.js';
-import { PiHostService, type PiHostConfig } from '../src/host.js';
-import { isSafeId } from '../src/canonical.js';
+import { PiHostService, type Binding, type PiHostConfig } from '../src/host.js';
+import { isSafeId, safeLabel } from '../src/canonical.js';
 import type { RequestRecord } from '../src/types.js';
 import {
   FakeRuntime,
@@ -241,6 +241,95 @@ test(
     assert.equal(detailFiles[0]?.includes(PRIVATE_MARKER), false);
   }
 );
+
+// A fixed timestamp also detects an atomic replacement with identical bytes.
+const preservedTime = new Date('2000-01-01T00:00:00Z');
+
+test('session reopens persist import and ownership changes only', { skip: needsPi }, async (t) => {
+  const env = await createTestEnvironment();
+  const host = hostFor(env, new FakeRuntimeFactory({ sessionId: env.sessionId }));
+  t.after(async () => {
+    await host.close();
+    await rm(env.root, { recursive: true, force: true });
+  });
+
+  const request = { workspace_id: 'ws-a', native_session_id: env.sessionId };
+  const first = await host.open('alice', { ...request, max_entries: 1 });
+  assert.equal(first.has_more, true);
+  const path = join(env.stateDir, 'bindings', `${safeLabel(first.session_id)}.json`);
+  const readBinding = async (): Promise<Binding> => JSON.parse(await readFile(path, 'utf8'));
+  assert.equal((await readBinding()).imported_through, first.imported_through);
+
+  const imported = await host.open('alice', request);
+  assert.ok(imported.imported_through > first.imported_through);
+  assert.equal((await readBinding()).imported_through, imported.imported_through);
+  await utimes(path, preservedTime, preservedTime);
+  const unchanged = await host.open('alice', request);
+  assert.deepEqual(unchanged.entries, []);
+  assert.equal((await stat(path)).mtimeMs, preservedTime.getTime());
+
+  const moved = join(env.sessionDir, 'moved.jsonl');
+  await rename(env.sessionFile, moved);
+  await host.open('alice', request);
+  assert.equal((await readBinding()).session_file, moved);
+
+  await host.open('alice', { ...request, mode: 'continue' });
+  assert.equal((await readBinding()).write_peer, 'alice');
+  await utimes(path, preservedTime, preservedTime);
+  await host.open('alice', { ...request, mode: 'continue' });
+  assert.equal((await stat(path)).mtimeMs, preservedTime.getTime());
+});
+
+test('repeated reads keep verified tool details and repair stale records', { skip: needsPi }, async (t) => {
+  const env = await createTestEnvironment();
+  const host = hostFor(env, new FakeRuntimeFactory({ sessionId: env.sessionId }));
+  t.after(async () => {
+    await host.close();
+    await rm(env.root, { recursive: true, force: true });
+  });
+
+  const { sessionId } = await openSession(host, env);
+  const dir = join(env.stateDir, 'details');
+  const [filename] = await readdir(dir);
+  assert.ok(filename);
+  const path = join(dir, filename);
+  const expected = JSON.parse(await readFile(path, 'utf8'));
+  await utimes(path, preservedTime, preservedTime);
+  await host.read('alice', sessionId, 0, 128);
+  await openSession(host, env);
+  assert.equal((await stat(path)).mtimeMs, preservedTime.getTime());
+
+  for (const field of ['content', 'digest']) {
+    await writeFile(path, JSON.stringify({ ...expected, [field]: 'stale' }));
+    await host.read('alice', sessionId, 0, 128);
+    assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), expected);
+  }
+});
+
+test('identical tool details retain both session owners', { skip: needsPi }, async (t) => {
+  const env = await createTestEnvironment();
+  const host = hostFor(env, new FakeRuntimeFactory({ sessionId: env.sessionId }));
+  t.after(async () => {
+    await host.close();
+    await rm(env.root, { recursive: true, force: true });
+  });
+
+  await openSession(host, env);
+  const [filename] = await readdir(join(env.stateDir, 'details'));
+  assert.ok(filename);
+  const reference = `sha256/${filename.slice(0, -'.json'.length)}`;
+  const original = await host.detail('alice', reference);
+  await assert.rejects(host.detail('bob', reference), hostError('grant_denied'));
+  await writeSessionFixture(
+    join(env.sessionDir, 'second.jsonl'),
+    'second',
+    env.otherWorkspace,
+    syntheticEntries()
+  );
+  await host.open('bob', { workspace_id: 'ws-b', native_session_id: 'second' });
+  assert.deepEqual(await host.detail('bob', reference), original);
+  assert.deepEqual(await host.detail('alice', reference), original);
+});
 
 test('workspace and session authorization is enforced', { skip: needsPi }, async (t) => {
   const env = await createTestEnvironment();
