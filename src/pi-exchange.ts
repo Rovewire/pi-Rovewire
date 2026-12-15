@@ -113,7 +113,7 @@ export class LiveWindow {
   private bytes = 0;
   private active = false;
   private incomplete = false;
-  private blocks = new Map<string, Row>();
+  private blocks = new Map<string, PreviewBlock>();
   private blockBytes = 0;
   private lastRead = Date.now();
 
@@ -129,20 +129,17 @@ export class LiveWindow {
     }
     if (!block || this.incomplete) return;
     const prior = this.blocks.get(block);
-    if (!this.active || (event === 'content.started' ? !!prior : !prior || prior.type !== payload.type)) {
+    const valid = event === 'content.started' ? !prior : prior && prior.value.type === payload.type;
+    if (!this.active || !valid) {
       this.incomplete = true;
       return;
     }
-    const value: Row = { ...prior, ...payload, id: block };
-    if (event === 'content.delta' && typeof payload.text === 'string') {
-      value.text = String(prior?.text ?? '') + payload.text;
-    }
-    // Account for each fragment once. Check exact encoded size only when serving a snapshot.
-    this.blockBytes += Buffer.byteLength(JSON.stringify(payload)) + (prior ? 0 : 80);
-    if (this.blockBytes > 262144 || this.blocks.size >= 1024 && !prior) {
+    const next = updateBlock(block, prior, event, payload);
+    this.blockBytes += next.bytes - (prior?.bytes ?? 0);
+    if (this.blockBytes > MAX_BASELINE_BYTES || (!prior && this.blocks.size >= 1024)) {
       this.blocks.clear();
       this.incomplete = true;
-    } else this.blocks.set(block, value);
+    } else this.blocks.set(block, next);
   }
   private frames: { value: Row; bytes: number }[] = [];
 
@@ -193,9 +190,9 @@ export class LiveWindow {
     this.lastRead = Date.now();
     if (this.incomplete) throw new Rejection('stale_cursor');
     const active = this.active ? [{ stream_id: this.stream, message_id: this.stream, next_index: this.index,
-      blocks: [...this.blocks.values()].map(block => ({ ...block })) }] : [];
+      blocks: [...this.blocks.values()].map(block => ({ ...block.value })) }] : [];
     const result = { epoch: this.epoch, revision: String(this.revision), active };
-    if (Buffer.byteLength(JSON.stringify(result)) > 262144) throw new Rejection('payload_too_large');
+    if (jsonBytes(result) > MAX_BASELINE_BYTES) throw new Rejection('payload_too_large');
     return result;
   }
 
@@ -219,4 +216,35 @@ export class LiveWindow {
     }
     return { epoch: this.epoch, frames, next: String(after + frames.length), has_more: after + frames.length < this.revision };
   }
+}
+
+const MAX_BASELINE_BYTES = 256 * 1024;
+
+interface PreviewBlock {
+  value: Row;
+  bytes: number;
+  lastUnit: string;
+}
+
+function jsonBytes(value: Row | string): number {
+  return Buffer.byteLength(JSON.stringify(value));
+}
+
+function updateBlock(id: string, previous: PreviewBlock | undefined, event: string, payload: Row): PreviewBlock {
+  const { text, name } = payload;
+  // Withheld tool deltas can advance the stream without changing its visible state.
+  if (previous && text === undefined && name === undefined) return previous;
+  if (event === 'content.delta' && typeof previous?.value.text === 'string' && typeof text === 'string') {
+    if (!text) return previous;
+    // A surrogate pair split across frames encodes differently from two lone surrogates.
+    // Recount just the join and the new fragment, never the growing prefix.
+    const added = jsonBytes(previous.lastUnit + text) - jsonBytes(previous.lastUnit);
+    return {
+      value: { ...previous.value, text: previous.value.text + text },
+      bytes: previous.bytes + added,
+      lastUnit: text.slice(-1)
+    };
+  }
+  const value: Row = { ...previous?.value, ...payload, id };
+  return { value, bytes: jsonBytes(value), lastUnit: typeof text === 'string' ? text.slice(-1) : '' };
 }

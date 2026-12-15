@@ -55,6 +55,73 @@ test('Pi slow readers rebaseline after eviction and continue at the exact index'
   assert.deepEqual(win.baseline().active, []);
 });
 
+test('Pi can rebaseline a fragmented preview after the reader falls out of the replay window', () => {
+  const { win, start, send } = source();
+  send('start');
+  send('text_start');
+  send('toolcall_start', 1, { toolCall: { name: 'read' } });
+  for (let i = 0; i < 12000; i++) {
+    send('text_delta', 0, { delta: 'x' });
+    if (i % 2 === 0) send('toolcall_delta', 1, { delta: 'private' });
+  }
+  assert.throws(() => win.pull({ epoch: start.epoch, after: '0' }), /stale_cursor/);
+  const base = win.baseline();
+  const [active] = base.active as [{ next_index: number; blocks: { text?: string; name?: string }[] }];
+  assert.equal(active.next_index, 18003);
+  assert.equal(active.blocks[0]!.text, 'x'.repeat(12000));
+  assert.equal(active.blocks[1]!.name, 'read');
+  assert.doesNotMatch(JSON.stringify(base), /private/);
+  send('text_delta', 0, { delta: '!' });
+  const page = win.pull({ epoch: base.epoch, after: base.revision });
+  assert.equal((page.frames as { index: number }[])[0]!.index, active.next_index);
+  assert.equal(active.blocks[0]!.text.length, 12000);
+});
+
+test('Pi charges the final content and tool name in place of superseded values', () => {
+  const { win, send } = source(true);
+  send('start');
+  send('thinking_start');
+  send('thinking_delta', 0, { delta: 'x'.repeat(145000) });
+  send('thinking_end', 0, { content: 'y'.repeat(145000) });
+  send('toolcall_start', 1, { toolCall: { name: 'a'.repeat(90000) } });
+  send('toolcall_end', 1, { toolCall: { name: 'read', arguments: 'private' } });
+  send('text_start', 2);
+  send('text_delta', 2, { delta: 'z'.repeat(90000) });
+  const [active] = win.baseline().active as [{ blocks: { text?: string; name?: string }[] }];
+  assert.deepEqual(active.blocks.map(block => block.text ?? block.name),
+    ['y'.repeat(145000), 'read', 'z'.repeat(90000)]);
+  assert.doesNotMatch(JSON.stringify(active), /private/);
+});
+
+test('Pi measures escaped content across delta boundaries and still rejects oversized prefixes', () => {
+  const { win, send } = source();
+  send('start');
+  send('text_start');
+  const piece = '\n"\\\0中😀';
+  // Split the surrogate pair too. The next two frames keep both counters at three digits.
+  for (const delta of piece.repeat(60).split('')) send('text_delta', 0, { delta });
+  const padding = 262144 - Buffer.byteLength(JSON.stringify(win.baseline()));
+  send('text_delta', 0, { delta: 'a'.repeat(150000) });
+  send('text_delta', 0, { delta: 'b'.repeat(padding - 150000) });
+  assert.equal(Buffer.byteLength(JSON.stringify(win.baseline())), 262144);
+  send('text_delta', 0, { delta: '!' });
+  assert.throws(() => win.baseline(), /payload_too_large/);
+  send('text_delta', 0, { delta: '\0'.repeat(1000) });
+  assert.throws(() => win.baseline(), /stale_cursor/);
+  send('done');
+  assert.deepEqual(win.baseline().active, []);
+});
+
+test('Pi retains at most 1024 blocks even when they contain no text', () => {
+  const { win, send } = source();
+  send('start');
+  for (let i = 0; i < 1024; i++) send('text_start', i);
+  const [active] = win.baseline().active as [{ blocks: unknown[] }];
+  assert.equal(active.blocks.length, 1024);
+  send('text_start', 1024);
+  assert.throws(() => win.baseline(), /stale_cursor/);
+});
+
 test('Pi entry variants distinguish usage, context boundaries and restricted custom state', () => {
   const entries = [
     { type: 'message', message: { role: 'user' as const, content: 'hi' } },
