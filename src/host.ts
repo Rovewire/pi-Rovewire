@@ -1,6 +1,7 @@
 import { stat } from 'node:fs/promises';
 import { alias, exchange, page, respond, row, state, Rejection } from './session-exchange.js';
-import { projectPi, LiveWindow } from './pi-exchange.js';
+import { projectPi } from './pi-exchange.js';
+import { LiveWindows } from './live-windows.js';
 import { loadAttachments, withAttachmentContext, type AttachedFile } from './attachments.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { isAbsolute, join, resolve } from 'node:path';
@@ -200,7 +201,7 @@ export class PiHostService {
   private readonly historyCache = new Map<string, {
     stamp: string; entries: ReturnType<typeof selectActiveBranch>; bytes: number;
   }>();
-  private readonly windows = new Map<string, LiveWindow>();
+  private readonly windows = new LiveWindows();
   private readonly liveHints = new Map<string, LiveEvent[]>();
   private readonly liveFrames = new Map<string, BufferedLive[]>();
   private liveSequence = 0;
@@ -835,10 +836,7 @@ export class PiHostService {
           target_attempt_id: attempt, disposition: result.disposition, state: result.disposition === 'queued' ? 'queued' : 'completed' };
       }
       if (x.op === 'live.baseline' || x.op === 'live.pull') {
-        for (const [id, win] of this.windows) if (win.expired) this.windows.delete(id);
-        if (!this.windows.has(session) && this.windows.size >= 16) throw new Rejection('rate_limited');
-        const live = this.windows.get(session) ?? new LiveWindow();
-        this.windows.set(session, live);
+        const live = this.windows.acquire(session);
         return x.op === 'live.baseline' ? live.baseline() : live.pull(x.body);
       }
       if (['session.resume', 'session.rename', 'model.list', 'model.select', 'context.compact'].includes(x.op)) {
@@ -1189,6 +1187,7 @@ export class PiHostService {
       }
       const settledPromise = runtime.waitForSettled(60_000, settleBaseline);
       settledPromise.catch(() => undefined);
+      this.windows.beginTurn(sessionId);
       promptAttempted = true;
       const accepted = await runtime.prompt(
         command ? resolvedPrompt.trimStart() : withAttachmentContext(resolvedPrompt, documents), images);
@@ -1733,7 +1732,7 @@ export class PiHostService {
     const unsubscribe = runtime.onEvent((record) => {
       if (this.runtimes.get(sessionId) !== runtime) return;
       dialogs.capture(record, this.activeAttempts.get(sessionId));
-      this.windows.get(sessionId)?.push(record, this.config.publishReasoning === true);
+      this.windows.current(sessionId)?.push(record, this.config.publishReasoning === true);
       const event = projectLive(record);
       if (!event) return;
       const buffer = this.liveHints.get(sessionId) ?? [];

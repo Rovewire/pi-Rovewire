@@ -277,6 +277,52 @@ test('workspace and session authorization is enforced', { skip: needsPi }, async
   );
 });
 
+for (const idleMs of [59_999, 60_000]) {
+  test(`Pi can resume a subscribed preview after ${idleMs} ms of silence`, { skip: needsPi }, async (t) => {
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    const env = await createTestEnvironment();
+    const factory = new FakeRuntimeFactory({
+      sessionId: env.sessionId,
+      entries: writableSyntheticEntries()
+    });
+    const host = hostFor(env, factory);
+    t.after(async () => {
+      await host.close();
+      await rm(env.root, { recursive: true, force: true });
+    });
+
+    const { sessionId } = await openSession(host, env, 'alice', 'continue');
+    const baseline = async () => {
+      const reply = await host.exchange('alice', {
+        method: 'host_exchange', revision: 2, op: 'live.baseline',
+        request_id: '6b968cd8-2440-43dd-8f98-25202035200c',
+        target: { session_id: sessionId, binding_id: 'preview', workspace_id: 'ws-a' }, body: {}
+      }) as { result: { epoch: string; active: { blocks: { text: string }[] }[] } };
+      return reply.result;
+    };
+    const before = await baseline();
+    assert.deepEqual(before.active, []);
+    now += idleMs;
+    const turn = host.submit('alice', sessionId, 'idle-turn', 'hello', undefined);
+    await waitForPrompt(() => factory.lastRuntime);
+    const runtime = factory.lastRuntime!;
+    try {
+      for (const event of [{ type: 'start' }, { type: 'text_start' }, { type: 'text_delta', delta: 'abc' }]) {
+        runtime.emit({ type: 'message_update', assistantMessageEvent: { ...event, contentIndex: 0 } });
+      }
+      now += 100;
+      const busy = await baseline();
+      assert.equal(busy.active[0]?.blocks[0]?.text, 'abc');
+      assert.equal(busy.epoch === before.epoch, idleMs < 60_000);
+    } finally {
+      runtime.append(...turnEntries(1, 'hello'));
+      runtime.settle({ type: 'agent_settled', aborted: false });
+      assert.equal((await turn).state, 'completed');
+    }
+  });
+}
+
 test('busy submit rejects without prompting Pi', { skip: needsPi }, async (t) => {
   const env = await createTestEnvironment();
   const factory = new FakeRuntimeFactory({
